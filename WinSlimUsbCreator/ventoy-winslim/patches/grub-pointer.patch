@@ -1,0 +1,1672 @@
+diff --git a/grub-core/gfxmenu/gfxmenu.c b/grub-core/gfxmenu/gfxmenu.c
+index 1b2d5c0..e961e2d 100644
+--- a/grub-core/gfxmenu/gfxmenu.c
++++ b/grub-core/gfxmenu/gfxmenu.c
+@@ -138,6 +138,7 @@ grub_gfxmenu_try (int entry, grub_menu_t menu, int nested)
+   instance->fini = grub_gfxmenu_viewer_fini;
+   instance->print_timeout = grub_gfxmenu_print_timeout;
+   instance->clear_timeout = grub_gfxmenu_clear_timeout;
++  instance->pointer_move = grub_gfxmenu_pointer_move;
+   if (view->menu_title_offset)
+     instance->scroll_chosen_entry = grub_gfxmenu_scroll_chosen_entry;
+ 
+diff --git a/grub-core/gfxmenu/gui_list.c b/grub-core/gfxmenu/gui_list.c
+index 6b25750..9c18b1c 100644
+--- a/grub-core/gfxmenu/gui_list.c
++++ b/grub-core/gfxmenu/gui_list.c
+@@ -884,10 +884,89 @@ static struct grub_gui_component_ops list_comp_ops =
+     .set_property = list_set_property
+   };
+ 
++/* Hit test for the mouse pointer.  Mirrors the geometry of list_paint ()
++   and draw_menu (), so it must be kept in sync with them.  */
++static int
++list_entry_at (void *vself, int x, int y)
++{
++  list_impl_t self = vself;
++  grub_gfxmenu_box_t box, itembox, selbox;
++  int content_x, content_y, content_width, content_height;
++  int num_shown_items, drawing_scrollbar;
++  int boxpad, item_vspace, step, max_toppad, rel, index;
++
++  if (!self->visible || !self->view || !self->view->menu
++      || !check_boxes (self))
++    return -1;
++  if (x < (int) self->bounds.x || y < (int) self->bounds.y
++      || x >= (int) (self->bounds.x + self->bounds.width)
++      || y >= (int) (self->bounds.y + self->bounds.height))
++    return -1;
++  x -= self->bounds.x;
++  y -= self->bounds.y;
++
++  box = self->menu_box;
++  num_shown_items = get_num_shown_items (self);
++  drawing_scrollbar = (self->draw_scrollbar
++                       && (num_shown_items < self->view->menu->size)
++                       && check_scrollbar (self));
++
++  content_x = box->get_left_pad (box);
++  content_y = box->get_top_pad (box);
++  content_width = self->bounds.width - content_x - box->get_right_pad (box);
++  content_height = self->bounds.height - content_y - box->get_bottom_pad (box);
++  switch (self->scrollbar_slice)
++    {
++      case SCROLLBAR_SLICE_WEST:
++        content_x += self->scrollbar_right_pad;
++        content_width -= self->scrollbar_right_pad;
++        break;
++      case SCROLLBAR_SLICE_CENTER:
++        if (drawing_scrollbar)
++          content_width -= self->scrollbar_width + self->scrollbar_left_pad
++                           + self->scrollbar_right_pad;
++        break;
++      case SCROLLBAR_SLICE_EAST:
++        content_width -= self->scrollbar_left_pad;
++        break;
++    }
++
++  /* draw_menu () insets the items by item_padding on every side.  */
++  boxpad = self->item_padding;
++  x -= content_x + boxpad;
++  y -= content_y + boxpad;
++  if (x < 0 || y < 0 || x >= content_width - 2 * boxpad
++      || y >= content_height - 2 * boxpad)
++    return -1;
++
++  itembox = self->item_box;
++  selbox = self->selected_item_box;
++  max_toppad = grub_max (itembox->get_top_pad (itembox),
++                         selbox->get_top_pad (selbox));
++  item_vspace = self->item_spacing;
++  step = self->item_height + item_vspace;
++  if (step <= 0)
++    return -1;
++
++  /* Item text boxes start at max_toppad within each step; share the
++     spacing between neighbours so there is no dead gap between entries.  */
++  rel = y - max_toppad + item_vspace / 2;
++  if (rel < 0)
++    return -1;
++  index = rel / step;
++  if (index >= num_shown_items)
++    return -1;
++  index += self->first_shown_index;
++  if (index < 0 || index >= self->view->menu->size)
++    return -1;
++  return index;
++}
++
+ static struct grub_gui_list_ops list_ops =
+ {
+   .set_view_info = list_set_view_info,
+-  .refresh_list = list_refresh_info
++  .refresh_list = list_refresh_info,
++  .entry_at = list_entry_at
+ };
+ 
+ grub_gui_component_t
+diff --git a/grub-core/gfxmenu/view.c b/grub-core/gfxmenu/view.c
+index b69f099..14ad79a 100644
+--- a/grub-core/gfxmenu/view.c
++++ b/grub-core/gfxmenu/view.c
+@@ -38,6 +38,7 @@
+ #include <grub/icon_manager.h>
+ #include <grub/i18n.h>
+ #include <grub/charset.h>
++#include <grub/env.h>
+ 
+ static void
+ init_terminal (grub_gfxmenu_view_t view);
+@@ -104,6 +105,14 @@ grub_gfxmenu_view_new (const char *theme_path,
+   view->title_text = grub_strdup (_("GRUB Boot Menu"));
+   view->progress_message_text = 0;
+   view->theme_path = 0;
++  view->menu_title_offset = 0;
++  view->pointer_visible = 0;
++  view->pointer_x = 0;
++  view->pointer_y = 0;
++  view->pointer_shape = 0;
++  view->pointer_size = 0;
++  view->pointer_bitmaps[0] = 0;
++  view->pointer_bitmaps[1] = 0;
+ 
+   /* Set the timeout bar's frame.  */
+   view->progress_message_frame.width = view->screen.width * 4 / 5;
+@@ -137,6 +146,8 @@ grub_gfxmenu_view_destroy (grub_gfxmenu_view_t view)
+     }
+   grub_video_bitmap_destroy (view->raw_desktop_image);
+   grub_video_bitmap_destroy (view->scaled_desktop_image);
++  grub_video_bitmap_destroy (view->pointer_bitmaps[0]);
++  grub_video_bitmap_destroy (view->pointer_bitmaps[1]);
+   if (view->terminal_box)
+     view->terminal_box->destroy (view->terminal_box);
+   grub_free (view->terminal_font_name);
+@@ -317,6 +328,300 @@ draw_message (grub_gfxmenu_view_t view)
+   grub_font_draw_string (text, font, color, x, y);
+ }
+ 
++/* Mouse pointer.
++ *
++ * Pointer images are looked up as pointer/<shape>_<size>.png, first in the
++ * theme directory and then in $prefix (the Ventoy EFI partition), where
++ * <shape> is "arrow" or "hand" (shown over menu entries) and <size> is 32,
++ * 48 or 64, chosen from the screen height.  The hotspot is the image centre,
++ * so any hotspot can be expressed with transparent padding.  Without images
++ * a plain arrow is drawn.  */
++
++#define POINTER_ARROW	0
++#define POINTER_HAND	1
++
++static const char *const pointer_shape_names[] = { "arrow", "hand" };
++static const int pointer_sizes[] = { 32, 48, 64 };
++
++static struct grub_video_bitmap *
++load_pointer_bitmap (const char *dir, const char *shape, int size)
++{
++  struct grub_video_bitmap *bitmap = 0;
++  grub_size_t len;
++  char *path;
++
++  if (!dir || !*dir)
++    return 0;
++  /* grub_get_dirname () keeps the trailing slash, $prefix has none.  */
++  len = grub_strlen (dir);
++  path = grub_xasprintf ("%s%spointer/%s_%d.png", dir,
++                         dir[len - 1] == '/' ? "" : "/", shape, size);
++  if (!path)
++    {
++      grub_errno = GRUB_ERR_NONE;
++      return 0;
++    }
++  if (grub_video_bitmap_load (&bitmap, path) != GRUB_ERR_NONE)
++    bitmap = 0;
++  grub_errno = GRUB_ERR_NONE;
++  grub_free (path);
++  return bitmap;
++}
++
++static void
++load_pointer_bitmaps (grub_gfxmenu_view_t view)
++{
++  char *theme_dir = view->theme_path ? grub_get_dirname (view->theme_path) : 0;
++  const char *prefix = grub_env_get ("prefix");
++  int wanted = (int) view->screen.height * 32 / 1080;
++  int size = pointer_sizes[0];
++  unsigned i;
++  int shape;
++
++  for (i = 0; i < ARRAY_SIZE (pointer_sizes); i++)
++    {
++      int best = size - wanted;
++      int diff = pointer_sizes[i] - wanted;
++      if ((diff < 0 ? -diff : diff) < (best < 0 ? -best : best))
++        size = pointer_sizes[i];
++    }
++
++  if (view->pointer_size == size)
++    {
++      grub_free (theme_dir);
++      return;
++    }
++  view->pointer_size = size;
++
++  for (shape = POINTER_ARROW; shape <= POINTER_HAND; shape++)
++    {
++      struct grub_video_bitmap *bitmap;
++
++      bitmap = load_pointer_bitmap (theme_dir, pointer_shape_names[shape], size);
++      if (!bitmap)
++        bitmap = load_pointer_bitmap (prefix, pointer_shape_names[shape], size);
++      grub_video_bitmap_destroy (view->pointer_bitmaps[shape]);
++      view->pointer_bitmaps[shape] = bitmap;
++    }
++
++  grub_free (theme_dir);
++}
++
++static struct grub_video_bitmap *
++pointer_bitmap (grub_gfxmenu_view_t view)
++{
++  if (view->pointer_bitmaps[view->pointer_shape])
++    return view->pointer_bitmaps[view->pointer_shape];
++  return view->pointer_bitmaps[POINTER_ARROW];
++}
++
++/* Pointer bounds in screen coordinates, possibly negative near the edges.  */
++static void
++pointer_bounds (grub_gfxmenu_view_t view, int *x, int *y, int *w, int *h)
++{
++  struct grub_video_bitmap *bitmap = pointer_bitmap (view);
++
++  if (bitmap)
++    {
++      *w = grub_video_bitmap_get_width (bitmap);
++      *h = grub_video_bitmap_get_height (bitmap);
++      *x = view->pointer_x - *w / 2;
++      *y = view->pointer_y - *h / 2;
++    }
++  else
++    {
++      /* Built-in arrow, hotspot at its tip.  */
++      int size = view->pointer_size ? view->pointer_size : 32;
++      *h = size * 5 / 8;
++      *w = *h * 2 / 3 + 1;
++      *x = view->pointer_x;
++      *y = view->pointer_y;
++    }
++}
++
++/* The same bounds clipped to the screen, or 0 when nothing is visible.  */
++static int
++pointer_rect (grub_gfxmenu_view_t view, grub_video_rect_t *rect)
++{
++  int x, y, w, h;
++  int x2, y2;
++
++  pointer_bounds (view, &x, &y, &w, &h);
++  x2 = x + w;
++  y2 = y + h;
++  if (x < 0)
++    x = 0;
++  if (y < 0)
++    y = 0;
++  if (x2 > (int) view->screen.width)
++    x2 = view->screen.width;
++  if (y2 > (int) view->screen.height)
++    y2 = view->screen.height;
++  if (x2 <= x || y2 <= y)
++    return 0;
++
++  rect->x = x;
++  rect->y = y;
++  rect->width = x2 - x;
++  rect->height = y2 - y;
++  return 1;
++}
++
++static void
++draw_pointer (grub_gfxmenu_view_t view, const grub_video_rect_t *region)
++{
++  struct grub_video_bitmap *bitmap;
++  grub_video_rect_t rect;
++  int x, y, w, h;
++
++  if (!view->pointer_visible || !pointer_rect (view, &rect)
++      || !grub_video_have_common_points (&rect, region))
++    return;
++
++  pointer_bounds (view, &x, &y, &w, &h);
++  bitmap = pointer_bitmap (view);
++  if (bitmap)
++    {
++      grub_video_blit_bitmap (bitmap, GRUB_VIDEO_BLIT_BLEND, x, y, 0, 0, w, h);
++      return;
++    }
++
++  {
++    grub_video_color_t black = grub_video_map_rgb (0, 0, 0);
++    grub_video_color_t white = grub_video_map_rgb (255, 255, 255);
++    int row;
++
++    for (row = 0; row < h; row++)
++      {
++        int width = 1 + row * 2 / 3;
++
++        grub_video_fill_rect (black, x, y + row, width, 1);
++        if (width > 2 && row < h - 1)
++          grub_video_fill_rect (white, x + 1, y + row, width - 2, 1);
++      }
++  }
++}
++
++struct pointer_hit
++{
++  int x;
++  int y;
++  int entry;
++};
++
++static void
++pointer_hit_visit (grub_gui_component_t component, void *userdata)
++{
++  struct pointer_hit *hit = userdata;
++  grub_gui_container_t parent;
++  grub_gui_list_t list;
++  int origin_x = 0, origin_y = 0;
++  int entry;
++
++  if (hit->entry >= 0 || !component->ops->is_instance (component, "list"))
++    return;
++  list = (grub_gui_list_t) component;
++  if (!list->ops->entry_at)
++    return;
++
++  /* Component bounds are relative to the parent container.  */
++  for (parent = component->ops->get_parent (component); parent;
++       parent = ((grub_gui_component_t) parent)->ops->get_parent (parent))
++    {
++      grub_video_rect_t bounds;
++
++      ((grub_gui_component_t) parent)->ops->get_bounds (parent, &bounds);
++      origin_x += bounds.x;
++      origin_y += bounds.y;
++    }
++
++  entry = list->ops->entry_at (list, hit->x - origin_x, hit->y - origin_y);
++  if (entry >= 0)
++    hit->entry = entry;
++}
++
++static int
++pointer_entry_at (grub_gfxmenu_view_t view, int x, int y)
++{
++  struct pointer_hit hit = { x, y, -1 };
++
++  if (view->canvas)
++    grub_gui_iterate_recursively ((grub_gui_component_t) view->canvas,
++                                  pointer_hit_visit, &hit);
++  return hit.entry;
++}
++
++static void
++redraw_pointer_rects (grub_gfxmenu_view_t view,
++                      const grub_video_rect_t *rects, int count)
++{
++  int i;
++
++  grub_video_set_area_status (GRUB_VIDEO_AREA_ENABLED);
++  for (i = 0; i < count; i++)
++    grub_gfxmenu_view_redraw (view, &rects[i]);
++}
++
++int
++grub_gfxmenu_pointer_move (void *data, int x, int y, int visible)
++{
++  grub_gfxmenu_view_t view = data;
++  grub_video_rect_t rects[2];
++  grub_video_area_status_t area_status;
++  unsigned region_x, region_y, region_w, region_h;
++  int count = 0;
++  int entry = -1;
++  int shape = POINTER_ARROW;
++  int i;
++
++  if (visible)
++    {
++      load_pointer_bitmaps (view);
++      entry = pointer_entry_at (view, x, y);
++      if (entry >= 0)
++        shape = POINTER_HAND;
++    }
++
++  if (view->pointer_visible == visible
++      && (!visible || (view->pointer_x == x && view->pointer_y == y
++                       && view->pointer_shape == shape)))
++    return entry;
++
++  if (view->pointer_visible && pointer_rect (view, &rects[count]))
++    count++;
++  view->pointer_visible = visible;
++  view->pointer_x = x;
++  view->pointer_y = y;
++  view->pointer_shape = shape;
++  if (visible && pointer_rect (view, &rects[count]))
++    count++;
++  if (!count)
++    return entry;
++
++  grub_video_get_area_status (&area_status);
++  grub_video_get_region (&region_x, &region_y, &region_w, &region_h);
++
++  redraw_pointer_rects (view, rects, count);
++
++  /* Present only what changed when the adapter can.  */
++  for (i = 0; i < count; i++)
++    if (grub_video_swap_buffers_rect (rects[i].x, rects[i].y,
++                                      rects[i].width, rects[i].height)
++        != GRUB_ERR_NONE)
++      break;
++  if (i < count)
++    {
++      grub_errno = GRUB_ERR_NONE;
++      grub_video_swap_buffers ();
++      if (view->double_repaint)
++        redraw_pointer_rects (view, rects, count);
++    }
++
++  grub_video_set_region (region_x, region_y, region_w, region_h);
++  grub_video_set_area_status (area_status);
++  return entry;
++}
++
+ void
+ grub_gfxmenu_view_redraw (grub_gfxmenu_view_t view,
+ 			  const grub_video_rect_t *region)
+@@ -337,6 +642,8 @@ grub_gfxmenu_view_redraw (grub_gfxmenu_view_t view,
+   draw_title (view);
+   if (grub_video_have_common_points (&view->progress_message_frame, region))
+     draw_message (view);
++  /* The pointer stays on top of whatever is repainted.  */
++  draw_pointer (view, region);
+ 
+   if (area_status == GRUB_VIDEO_AREA_ENABLED)
+     grub_video_set_area_status (GRUB_VIDEO_AREA_ENABLED);
+diff --git a/grub-core/normal/menu.c b/grub-core/normal/menu.c
+index d493479..b2d5872 100644
+--- a/grub-core/normal/menu.c
++++ b/grub-core/normal/menu.c
+@@ -34,9 +34,14 @@
+ #include <grub/dl.h>
+ #include <grub/env.h>
+ #include <grub/extcmd.h>
++#include <grub/pointer.h>
+ #include <grub/ventoy.h>
+ #include "ventoy/ventoy_def.h"
+ 
++/* Pointer (mouse/touch) support, see grub/pointer.h.  */
++struct grub_pointer_source *grub_pointer_source;
++int grub_pointer_menu_active;
++
+ int g_ventoy_menu_refresh = 0;
+ int g_ventoy_memdisk_mode = 0;
+ int g_ventoy_iso_raw = 0;
+@@ -584,6 +589,182 @@ grub_menu_register_viewer (struct grub_menu_viewer *viewer)
+   viewers = viewer;
+ }
+ 
++/* Pointer handling for the menu.  The pointer only appears once the mouse
++   is used, keeps its position across menus and acts on button release, so a
++   click that opens a menu is not taken again by the next one.  */
++
++/* Pseudo key: pointer activity that needs no action besides cancelling the
++   timeout like any key press would.  */
++#define MENU_POINTER_ACTIVITY	(GRUB_TERM_EXTENDED | 0x7f)
++/* Pointer redraws are throttled; clicks are never delayed.  */
++#define MENU_POINTER_REDRAW_MS	10
++
++static int menu_pointer_visible;
++static int menu_pointer_x;
++static int menu_pointer_y;
++static int menu_pointer_dirty;
++static int menu_pointer_hover;
++static grub_uint64_t menu_pointer_last_draw;
++static unsigned menu_pointer_armed;
++static int menu_pointer_armed_entry = -1;
++
++static int
++menu_pointer_supported (void)
++{
++  struct grub_menu_viewer *cur;
++
++  for (cur = viewers; cur; cur = cur->next)
++    if (cur->pointer_move)
++      return 1;
++  return 0;
++}
++
++/* Draw the pointer at its current position and return the entry under it.  */
++static int
++menu_pointer_move (void)
++{
++  struct grub_menu_viewer *cur;
++  int entry = -1;
++
++  for (cur = viewers; cur; cur = cur->next)
++    if (cur->pointer_move)
++      {
++        int found = cur->pointer_move (cur->data, menu_pointer_x,
++                                       menu_pointer_y, menu_pointer_visible);
++        if (found >= 0)
++          entry = found;
++      }
++
++  menu_pointer_dirty = 0;
++  menu_pointer_last_draw = grub_get_time_ms ();
++  return entry;
++}
++
++static int
++menu_pointer_wheel_key (int wheel)
++{
++  int key = wheel > 0 ? GRUB_TERM_KEY_DOWN : GRUB_TERM_KEY_UP;
++  int extra = (wheel > 0 ? wheel : -wheel) - 1;
++
++  while (extra-- > 0)
++    ventoy_menu_push_key (key);
++  return key;
++}
++
++/* Viewers without pointer support (text menu): clicks act as keys.  */
++static int
++menu_pointer_legacy_key (const struct grub_pointer_state *state)
++{
++  menu_pointer_armed |= state->pressed;
++  if (state->released & menu_pointer_armed & GRUB_POINTER_BUTTON_LEFT)
++    {
++      menu_pointer_armed &= ~GRUB_POINTER_BUTTON_LEFT;
++      return '\r';
++    }
++  if (state->released & menu_pointer_armed & GRUB_POINTER_BUTTON_RIGHT)
++    {
++      menu_pointer_armed &= ~GRUB_POINTER_BUTTON_RIGHT;
++      return GRUB_TERM_ESC;
++    }
++  if (state->wheel)
++    return menu_pointer_wheel_key (state->wheel);
++  return GRUB_TERM_NO_KEY;
++}
++
++/* Read the pointer and turn it into menu input: hovering selects the entry
++   under the pointer, a left click on an entry returns Enter (after selecting
++   it), a right click returns Esc and the wheel returns arrow keys.  */
++static int
++menu_pointer_poll (grub_menu_t menu, int *current_entry)
++{
++  struct grub_pointer_state state;
++  int key = GRUB_TERM_NO_KEY;
++  int active;
++
++  if (!grub_pointer_source || !grub_pointer_source->poll)
++    return GRUB_TERM_NO_KEY;
++
++  grub_memset (&state, 0, sizeof (state));
++  active = grub_pointer_source->poll (&state);
++  if (active && !menu_pointer_supported ())
++    return menu_pointer_legacy_key (&state);
++
++  if (active)
++    {
++      key = MENU_POINTER_ACTIVITY;
++      if (state.moved || !menu_pointer_visible)
++        {
++          menu_pointer_x = state.x;
++          menu_pointer_y = state.y;
++          menu_pointer_visible = 1;
++          menu_pointer_dirty = 1;
++          menu_pointer_hover = state.moved;
++        }
++    }
++
++  if (state.pressed || state.released)
++    {
++      /* Hit-test again: the list may have scrolled under a still pointer.  */
++      int entry = menu_pointer_move ();
++
++      menu_pointer_hover = 0;
++      if (state.pressed & GRUB_POINTER_BUTTON_LEFT)
++        {
++          menu_pointer_armed |= GRUB_POINTER_BUTTON_LEFT;
++          menu_pointer_armed_entry = entry;
++        }
++      if (state.pressed & GRUB_POINTER_BUTTON_RIGHT)
++        menu_pointer_armed |= GRUB_POINTER_BUTTON_RIGHT;
++
++      if ((state.released & menu_pointer_armed & GRUB_POINTER_BUTTON_LEFT))
++        {
++          menu_pointer_armed &= ~GRUB_POINTER_BUTTON_LEFT;
++          if (entry >= 0 && entry == menu_pointer_armed_entry)
++            {
++              if (entry != *current_entry)
++                {
++                  *current_entry = entry;
++                  menu_set_chosen_entry (menu, entry);
++                }
++              return '\r';
++            }
++        }
++      if ((state.released & menu_pointer_armed & GRUB_POINTER_BUTTON_RIGHT))
++        {
++          menu_pointer_armed &= ~GRUB_POINTER_BUTTON_RIGHT;
++          return GRUB_TERM_ESC;
++        }
++    }
++  else if (menu_pointer_dirty
++           && grub_get_time_ms () - menu_pointer_last_draw
++              >= MENU_POINTER_REDRAW_MS)
++    {
++      int entry = menu_pointer_move ();
++
++      if (menu_pointer_hover && entry >= 0 && entry != *current_entry)
++        {
++          *current_entry = entry;
++          menu_set_chosen_entry (menu, entry);
++        }
++      menu_pointer_hover = 0;
++    }
++
++  if (active && state.wheel)
++    return menu_pointer_wheel_key (state.wheel);
++  return key;
++}
++
++/* Called whenever the menu has been (re)drawn from scratch.  */
++static void
++menu_pointer_reset (void)
++{
++  menu_pointer_armed = 0;
++  menu_pointer_armed_entry = -1;
++  menu_pointer_hover = 0;
++  if (menu_pointer_visible)
++    menu_pointer_move ();
++}
++
+ static int
+ menuentry_eq (const char *id, const char *spec)
+ {
+@@ -786,6 +967,7 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
+  refresh:
+   menu_set_chosen_tip(menu, current_entry);
+   menu_init (current_entry, menu, nested);
++  menu_pointer_reset ();
+ 
+   /* Initialize the time.  */
+   saved_time = grub_get_time_ms ();
+@@ -823,7 +1005,11 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
+     if (g_vt_key_num > 0) {
+         c = ventoy_menu_pop_key();
+     } else {
++        grub_pointer_menu_active = 1;
+         c = grub_getkey_noblock ();
++        if (c == GRUB_TERM_NO_KEY)
++          c = menu_pointer_poll (menu, &current_entry);
++        grub_pointer_menu_active = 0;
+     }
+ 
+       /* Negative values are returned on error. */
+@@ -838,6 +1024,9 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
+ 
+ 	  switch (c)
+ 	    {
++	    case MENU_POINTER_ACTIVITY:
++	      break;
++
+ 	    case GRUB_TERM_KEY_HOME:
+ 	    case GRUB_TERM_CTRL | 'a':
+ 	      current_entry = 0;
+diff --git a/grub-core/term/efi/mouse.c b/grub-core/term/efi/mouse.c
+index 0d39817..899a4ea 100644
+--- a/grub-core/term/efi/mouse.c
++++ b/grub-core/term/efi/mouse.c
+@@ -16,14 +16,31 @@
+  *  along with GRUB.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++/*
++ * UEFI pointer driver.
++ *
++ * Reads every EFI_SIMPLE_POINTER_PROTOCOL (mice, touchpads) and
++ * EFI_ABSOLUTE_POINTER_PROTOCOL (touch screens, tablets, virtual machines)
++ * and keeps a pointer position in screen pixels.  The graphical menu reads it
++ * through grub_pointer_source to draw a pointer and select entries with it.
++ *
++ * Outside the menu, the "mouse" terminal input (terminal_input --append
++ * mouse) maps a left click to Enter, a right click to Esc and the wheel to
++ * the arrow keys, so prompts can be answered without a keyboard.
++ */
++
+ #include <grub/dl.h>
+ #include <grub/term.h>
+ #include <grub/misc.h>
++#include <grub/mm.h>
+ #include <grub/types.h>
+ #include <grub/command.h>
+ #include <grub/i18n.h>
+ #include <grub/err.h>
+ #include <grub/env.h>
++#include <grub/time.h>
++#include <grub/video.h>
++#include <grub/pointer.h>
+ #include <grub/efi/efi.h>
+ #include <grub/efi/api.h>
+ 
+@@ -34,6 +51,14 @@ GRUB_MOD_LICENSE ("GPLv3+");
+     { 0x9a, 0x4f, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d } \
+   }
+ 
++#define GRUB_EFI_ABSOLUTE_POINTER_GUID  \
++  { 0x8d59d32b, 0xc655, 0x4ae9, \
++    { 0x9b, 0x15, 0xf2, 0x59, 0x04, 0x99, 0x2a, 0x43 } \
++  }
++
++#define GRUB_EFI_ABSP_TOUCH_ACTIVE	0x00000001
++#define GRUB_EFI_ABSP_ALT_ACTIVE	0x00000002
++
+ typedef struct
+ {
+   grub_efi_int32_t x;
+@@ -43,8 +68,6 @@ typedef struct
+   grub_efi_boolean_t right;
+ } grub_efi_mouse_state;
+ 
+-grub_efi_mouse_state no_move = {0, 0, 0, 0, 0};
+-
+ typedef struct
+ {
+   grub_efi_uint64_t x;
+@@ -60,180 +83,518 @@ struct grub_efi_simple_pointer_protocol
+                               grub_efi_boolean_t extended_verification);
+   grub_efi_status_t (*get_state) (struct grub_efi_simple_pointer_protocol *this,
+                                   grub_efi_mouse_state *state);
+-  grub_efi_event_t *wait_for_input;
++  grub_efi_event_t wait_for_input;
+   grub_efi_mouse_mode *mode;
+ };
+ typedef struct grub_efi_simple_pointer_protocol grub_efi_simple_pointer_protocol_t;
+ 
+ typedef struct
+ {
+-  grub_efi_uintn_t count;
+-  grub_efi_simple_pointer_protocol_t **mouse;
+-} grub_efi_mouse_prot_t;
++  grub_efi_uint64_t min_x;
++  grub_efi_uint64_t min_y;
++  grub_efi_uint64_t min_z;
++  grub_efi_uint64_t max_x;
++  grub_efi_uint64_t max_y;
++  grub_efi_uint64_t max_z;
++  grub_efi_uint32_t attributes;
++} grub_efi_absolute_pointer_mode;
++
++typedef struct
++{
++  grub_efi_uint64_t x;
++  grub_efi_uint64_t y;
++  grub_efi_uint64_t z;
++  grub_efi_uint32_t buttons;
++} grub_efi_absolute_pointer_state;
++
++struct grub_efi_absolute_pointer_protocol
++{
++  grub_efi_status_t (*reset) (struct grub_efi_absolute_pointer_protocol *this,
++                              grub_efi_boolean_t extended_verification);
++  grub_efi_status_t (*get_state) (struct grub_efi_absolute_pointer_protocol *this,
++                                  grub_efi_absolute_pointer_state *state);
++  grub_efi_event_t wait_for_input;
++  grub_efi_absolute_pointer_mode *mode;
++};
++typedef struct grub_efi_absolute_pointer_protocol grub_efi_absolute_pointer_protocol_t;
++
++struct pointer_device
++{
++  int absolute;
++  /* The protocol is looked up again on every poll: an unplugged USB mouse
++     frees its interface, and a cached pointer would then crash.  */
++  grub_efi_handle_t handle;
++  /* GetState returns EFI_NOT_READY while nothing changes, buttons included,
++     so the last known buttons are kept per device.  */
++  unsigned buttons;
++  /* Last absolute position read, so that a device that keeps reporting the
++     same position does not pull the pointer away from a mouse.  */
++  int has_last;
++  grub_uint64_t last_x;
++  grub_uint64_t last_y;
++};
++
++/* Firmware rescans for hot-plugged devices at most this often.  */
++#define RESCAN_INTERVAL_MS	2000
++/* Resolution assumed when a mouse reports none (EDK2 USB mouse default).  */
++#define DEFAULT_COUNTS_PER_MM	8
++/* Sub-pixel fixed point.  */
++#define SUBPX			256
++
++static struct pointer_device *devices;
++static grub_size_t num_devices;
++static grub_uint64_t last_scan_ms;
++static int scanned;
+ 
+-static grub_int32_t
+-mouse_div (grub_int32_t a, grub_uint64_t b)
++static int pointer_x = -1;
++static int pointer_y = -1;
++static unsigned screen_width;
++static unsigned screen_height;
++static grub_int64_t frac_x;
++static grub_int64_t frac_y;
++static unsigned current_buttons;
++static unsigned legacy_armed;
++
++static grub_int64_t
++sdiv64 (grub_int64_t n, grub_uint64_t d)
+ {
+-  grub_int32_t s = 1, q, ret;
+-  grub_uint64_t n = a;
+-  if (!b)
++  grub_uint64_t q;
++
++  if (!d)
+     return 0;
+-  if (a < 0)
+-  {
+-    s = -1;
+-    n = -a;
+-  }
+-  q = grub_divmod64 (n, b, NULL);
+-  ret = s * (q > 0 ? q : -q);
+-  return ret;
++  if (n < 0)
++    {
++      q = grub_divmod64 ((grub_uint64_t) -n, d, NULL);
++      return -(grub_int64_t) q;
++    }
++  return (grub_int64_t) grub_divmod64 ((grub_uint64_t) n, d, NULL);
++}
++
++static void *
++device_protocol (const struct pointer_device *dev)
++{
++  grub_efi_guid_t simple_guid = GRUB_EFI_SIMPLE_POINTER_GUID;
++  grub_efi_guid_t absolute_guid = GRUB_EFI_ABSOLUTE_POINTER_GUID;
++
++  return grub_efi_open_protocol (dev->handle,
++                                 dev->absolute ? &absolute_guid : &simple_guid,
++                                 GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL);
++}
++
++static int
++known_device (grub_efi_handle_t handle, int absolute)
++{
++  grub_size_t i;
++
++  for (i = 0; i < num_devices; i++)
++    if (devices[i].handle == handle && devices[i].absolute == absolute)
++      return 1;
++  return 0;
+ }
+ 
+-static grub_efi_mouse_prot_t *
+-grub_efi_mouse_prot_init (void)
++static void
++add_devices (grub_efi_guid_t *guid, int absolute)
+ {
+-  grub_efi_status_t status;
+-  grub_efi_guid_t mouse_guid = GRUB_EFI_SIMPLE_POINTER_GUID;
+-  grub_efi_mouse_prot_t *mouse_input = NULL;
+-  grub_efi_boot_services_t *b = grub_efi_system_table->boot_services;
+-  grub_efi_handle_t *buf;
+-  grub_efi_uintn_t count;
++  grub_efi_handle_t *handles;
++  grub_efi_uintn_t count = 0;
+   grub_efi_uintn_t i;
+ 
+-  status = efi_call_5 (b->locate_handle_buffer, GRUB_EFI_BY_PROTOCOL,
+-                       &mouse_guid, NULL, &count, &buf);
+-  if (status != GRUB_EFI_SUCCESS)
+-  {
+-#ifdef MOUSE_DEBUG
+-    grub_printf ("ERROR: SimplePointerProtocol not found.\n");
+-#endif
+-    return NULL;
+-  }
++  handles = grub_efi_locate_handle (GRUB_EFI_BY_PROTOCOL, guid, NULL, &count);
++  if (!handles)
++    {
++      grub_errno = GRUB_ERR_NONE;
++      return;
++    }
+ 
+-  mouse_input = grub_malloc (sizeof (grub_efi_mouse_prot_t));
+-  if (!mouse_input)
+-    goto end;
+-  mouse_input->mouse = grub_malloc (count
+-            * sizeof (grub_efi_simple_pointer_protocol_t *));
+-  if (!mouse_input->mouse)
+-  {
+-    grub_free (mouse_input);
+-    mouse_input = NULL;
+-    goto end;
+-  }
+-  mouse_input->count = count;
+   for (i = 0; i < count; i++)
+-  {
+-    efi_call_3 (b->handle_protocol,
+-                buf[i], &mouse_guid, (void **)&mouse_input->mouse[i]);
+-#ifdef MOUSE_DEBUG
+-    grub_printf ("%d %p ", (int)i, mouse_input->mouse[i]);
+-#endif
+-    efi_call_2 (mouse_input->mouse[i]->reset, mouse_input->mouse[i], 1);
+-#ifdef MOUSE_DEBUG
+-    grub_printf
+-      ("[%"PRIuGRUB_UINT64_T"] [%"PRIuGRUB_UINT64_T"] [%"PRIuGRUB_UINT64_T"]\n",
+-       mouse_input->mouse[i]->mode->x,
+-       mouse_input->mouse[i]->mode->y, mouse_input->mouse[i]->mode->z);
+-#endif
+-  }
+-  
+-end:  
+-  efi_call_1(b->free_pool, buf);
++    {
++      struct pointer_device *grown;
++      void *protocol;
++
++      if (known_device (handles[i], absolute))
++        continue;
++      protocol = grub_efi_open_protocol (handles[i], guid,
++                                         GRUB_EFI_OPEN_PROTOCOL_GET_PROTOCOL);
++      if (!protocol)
++        continue;
++
++      grown = grub_realloc (devices, (num_devices + 1) * sizeof (*devices));
++      if (!grown)
++        {
++          grub_errno = GRUB_ERR_NONE;
++          break;
++        }
++      devices = grown;
++      devices[num_devices].absolute = absolute;
++      devices[num_devices].handle = handles[i];
++      devices[num_devices].buttons = 0;
++      devices[num_devices].has_last = 0;
++      devices[num_devices].last_x = 0;
++      devices[num_devices].last_y = 0;
++      num_devices++;
++
++      /* A quick reset (no extended verification) clears stale movement.  */
++      if (absolute)
++        {
++          grub_efi_absolute_pointer_protocol_t *p = protocol;
++          efi_call_2 (p->reset, p, 0);
++        }
++      else
++        {
++          grub_efi_simple_pointer_protocol_t *p = protocol;
++          efi_call_2 (p->reset, p, 0);
++        }
++    }
+ 
+-  return mouse_input;
++  grub_free (handles);
+ }
+ 
+-static grub_err_t
+-grub_efi_mouse_input_init (struct grub_term_input *term)
++static void
++scan_devices (void)
++{
++  grub_efi_guid_t simple_guid = GRUB_EFI_SIMPLE_POINTER_GUID;
++  grub_efi_guid_t absolute_guid = GRUB_EFI_ABSOLUTE_POINTER_GUID;
++  grub_uint64_t now = grub_get_time_ms ();
++  grub_size_t i, kept = 0;
++
++  if (scanned && now - last_scan_ms < RESCAN_INTERVAL_MS)
++    return;
++  scanned = 1;
++  last_scan_ms = now;
++
++  /* Forget devices that went away.  */
++  for (i = 0; i < num_devices; i++)
++    if (device_protocol (&devices[i]))
++      devices[kept++] = devices[i];
++  num_devices = kept;
++
++  add_devices (&simple_guid, 0);
++  add_devices (&absolute_guid, 1);
++}
++
++static int
++env_int (const char *name, int fallback, int min, int max)
++{
++  const char *value = grub_env_get (name);
++  long parsed;
++
++  if (!value || !*value)
++    return fallback;
++  parsed = grub_strtol (value, NULL, 10);
++  grub_errno = GRUB_ERR_NONE;
++  if (parsed < min)
++    return min;
++  if (parsed > max)
++    return max;
++  return (int) parsed;
++}
++
++/* Convert mouse counts to 1/SUBPX pixels.  The speed follows the screen
++   height so that crossing the screen takes the same hand movement in any
++   video mode; "pointer_speed" (percent, default 100) tunes it.  */
++static grub_int64_t
++counts_to_subpx (grub_efi_int32_t counts, grub_uint64_t counts_per_mm,
++                 int speed)
+ {
+-  grub_efi_mouse_prot_t *mouse_input = NULL;
+-  if (term->data)
++  grub_int64_t lines = screen_height < 600 ? 600 : screen_height;
++  grub_int64_t numerator;
++  grub_uint64_t denominator;
++
++  if (!counts_per_mm)
++    counts_per_mm = DEFAULT_COUNTS_PER_MM;
++  /* Keep the arithmetic far from overflow with broken firmware values.  */
++  if (counts > 32767)
++    counts = 32767;
++  else if (counts < -32767)
++    counts = -32767;
++
++  numerator = (grub_int64_t) counts * SUBPX * DEFAULT_COUNTS_PER_MM
++              * speed * lines;
++  denominator = counts_per_mm * 100 * 1080;
++  return sdiv64 (numerator, denominator);
++}
++
++static int
++absolute_to_screen (grub_uint64_t value, grub_uint64_t min, grub_uint64_t max,
++                    unsigned size)
++{
++  grub_uint64_t range, offset;
++
++  if (!size)
++    return 0;
++  if (max <= min || value <= min)
++    return 0;
++  if (value >= max)
++    return (int) size - 1;
++  range = max - min;
++  offset = value - min;
++  while (range > 0xffffffffULL)
++    {
++      range >>= 1;
++      offset >>= 1;
++    }
++  return (int) grub_divmod64 (offset * (size - 1), range, NULL);
++}
++
++static int
++clamp (int value, unsigned size)
++{
++  if (value < 0 || !size)
+     return 0;
+-  mouse_input = grub_efi_mouse_prot_init ();
+-  if (!mouse_input)
+-    return GRUB_ERR_BAD_OS;
++  if (value >= (int) size)
++    return (int) size - 1;
++  return value;
++}
+ 
+-  term->data = (void *)mouse_input;
++static void
++update_screen_size (void)
++{
++  struct grub_video_mode_info info;
+ 
+-  return 0;
++  /* grub_video_get_info () reports an error without an active adapter.  */
++  if (!grub_video_adapter_active || grub_video_get_info (&info) != GRUB_ERR_NONE)
++    {
++      grub_errno = GRUB_ERR_NONE;
++      screen_width = screen_height = 0;
++      return;
++    }
++
++  if (info.width != screen_width || info.height != screen_height)
++    {
++      screen_width = info.width;
++      screen_height = info.height;
++      if (pointer_x < 0 || pointer_y < 0)
++        {
++          pointer_x = screen_width / 2;
++          pointer_y = screen_height / 2;
++        }
++      pointer_x = clamp (pointer_x, screen_width);
++      pointer_y = clamp (pointer_y, screen_height);
++      frac_x = frac_y = 0;
++    }
+ }
+ 
+ static int
+-grub_mouse_getkey (struct grub_term_input *term)
++efi_pointer_poll (struct grub_pointer_state *state)
+ {
+-  grub_efi_mouse_state cur;
+-  grub_efi_mouse_prot_t *mouse = term->data;
+-  //int x;
+-  int y;
+-  int delta = 0;
+-  const char *env;
+-  grub_efi_uintn_t i;
+-  if (!mouse)
++  grub_int64_t dx = 0, dy = 0;
++  int wheel = 0;
++  int abs_valid = 0, abs_x = 0, abs_y = 0;
++  unsigned buttons = 0;
++  int old_x, old_y;
++  int speed;
++  grub_size_t i;
++
++  update_screen_size ();
++  scan_devices ();
++  speed = env_int ("pointer_speed", 100, 10, 1000);
++
++  for (i = 0; i < num_devices; i++)
++    {
++      struct pointer_device *dev = &devices[i];
++      void *protocol = device_protocol (dev);
++      grub_efi_status_t status;
++
++      if (!protocol)
++        {
++          dev->buttons = 0;
++          continue;
++        }
++
++      if (dev->absolute)
++        {
++          grub_efi_absolute_pointer_protocol_t *p = protocol;
++          grub_efi_absolute_pointer_state s;
++
++          grub_memset (&s, 0, sizeof (s));
++          status = efi_call_2 (p->get_state, p, &s);
++          if (status == GRUB_EFI_SUCCESS)
++            {
++              dev->buttons = 0;
++              if (s.buttons & GRUB_EFI_ABSP_TOUCH_ACTIVE)
++                dev->buttons |= GRUB_POINTER_BUTTON_LEFT;
++              if (s.buttons & GRUB_EFI_ABSP_ALT_ACTIVE)
++                dev->buttons |= GRUB_POINTER_BUTTON_RIGHT;
++              if (p->mode && (!dev->has_last || s.x != dev->last_x
++                              || s.y != dev->last_y))
++                {
++                  dev->has_last = 1;
++                  dev->last_x = s.x;
++                  dev->last_y = s.y;
++                  abs_valid = 1;
++                  abs_x = absolute_to_screen (s.x, p->mode->min_x,
++                                              p->mode->max_x, screen_width);
++                  abs_y = absolute_to_screen (s.y, p->mode->min_y,
++                                              p->mode->max_y, screen_height);
++                }
++            }
++        }
++      else
++        {
++          grub_efi_simple_pointer_protocol_t *p = protocol;
++          grub_efi_mouse_state s;
++
++          grub_memset (&s, 0, sizeof (s));
++          status = efi_call_2 (p->get_state, p, &s);
++          if (status == GRUB_EFI_SUCCESS)
++            {
++              dev->buttons = 0;
++              if (s.left)
++                dev->buttons |= GRUB_POINTER_BUTTON_LEFT;
++              if (s.right)
++                dev->buttons |= GRUB_POINTER_BUTTON_RIGHT;
++              dx += counts_to_subpx (s.x, p->mode ? p->mode->x : 0, speed);
++              dy += counts_to_subpx (s.y, p->mode ? p->mode->y : 0, speed);
++              /* HID wheels report positive values when scrolling up.  */
++              if (s.z > 0)
++                wheel -= s.z > 3 ? 3 : s.z;
++              else if (s.z < 0)
++                wheel += s.z < -3 ? 3 : -s.z;
++            }
++        }
++      buttons |= dev->buttons;
++    }
++
++  old_x = pointer_x;
++  old_y = pointer_y;
++  if (screen_width && screen_height)
++    {
++      if (abs_valid)
++        {
++          pointer_x = abs_x;
++          pointer_y = abs_y;
++          frac_x = frac_y = 0;
++        }
++      frac_x += dx;
++      frac_y += dy;
++      pointer_x = clamp (pointer_x + (int) sdiv64 (frac_x, SUBPX), screen_width);
++      pointer_y = clamp (pointer_y + (int) sdiv64 (frac_y, SUBPX), screen_height);
++      frac_x -= sdiv64 (frac_x, SUBPX) * SUBPX;
++      frac_y -= sdiv64 (frac_y, SUBPX) * SUBPX;
++    }
++
++  state->x = pointer_x < 0 ? 0 : pointer_x;
++  state->y = pointer_y < 0 ? 0 : pointer_y;
++  state->moved = (pointer_x != old_x || pointer_y != old_y);
++  state->wheel = wheel;
++  state->buttons = buttons;
++  state->pressed = buttons & ~current_buttons;
++  state->released = current_buttons & ~buttons;
++  current_buttons = buttons;
++
++  return state->moved || state->wheel || state->pressed || state->released;
++}
++
++static struct grub_pointer_source efi_pointer_source =
++{
++  .poll = efi_pointer_poll,
++};
++
++static grub_err_t
++grub_efi_mouse_input_init (struct grub_term_input *term __attribute__ ((unused)))
++{
++  /* Devices may show up later (USB enumeration), so never fail here.  */
++  scan_devices ();
++  return GRUB_ERR_NONE;
++}
++
++static int
++grub_mouse_getkey (struct grub_term_input *term __attribute__ ((unused)))
++{
++  struct grub_pointer_state state;
++
++  /* The menu reads the pointer itself while it is on screen.  */
++  if (grub_pointer_menu_active)
++    {
++      legacy_armed = 0;
++      return GRUB_TERM_NO_KEY;
++    }
++
++  if (!efi_pointer_poll (&state))
+     return GRUB_TERM_NO_KEY;
+ 
+-  env = grub_env_get("mouse_delta");
+-  if (env)
+-    delta = (int)grub_strtol(env, NULL, 10);
+-  
+-  for (i = 0; i < mouse->count; i++)
+-  {
+-    efi_call_2 (mouse->mouse[i]->get_state, mouse->mouse[i], &cur);
+-    if (grub_memcmp (&cur, &no_move, sizeof (grub_efi_mouse_state)) != 0)
++  /* Act on release, and only for presses seen here, so that a click that
++     closed the menu cannot also answer the next prompt.  */
++  legacy_armed |= state.pressed;
++  if (state.released & legacy_armed & GRUB_POINTER_BUTTON_LEFT)
+     {
+-      y = mouse_div (cur.y, mouse->mouse[i]->mode->y);
+-      if (cur.left)
+-        return 0x0d;
+-      if (cur.right)
+-        return GRUB_TERM_ESC;
+-      if (y > delta)
+-        return GRUB_TERM_KEY_DOWN;
+-      if (y < -delta)
+-        return GRUB_TERM_KEY_UP;
++      legacy_armed &= ~GRUB_POINTER_BUTTON_LEFT;
++      return '\r';
+     }
+-  }
++  if (state.released & legacy_armed & GRUB_POINTER_BUTTON_RIGHT)
++    {
++      legacy_armed &= ~GRUB_POINTER_BUTTON_RIGHT;
++      return GRUB_TERM_ESC;
++    }
++  if (state.wheel > 0)
++    return GRUB_TERM_KEY_DOWN;
++  if (state.wheel < 0)
++    return GRUB_TERM_KEY_UP;
+   return GRUB_TERM_NO_KEY;
+ }
+ 
+-#ifdef MOUSE_DEBUG
+ static grub_err_t
+-grub_cmd_mouse_test (grub_command_t cmd __attribute__ ((unused)),
+-                    int argc __attribute__ ((unused)),
+-                    char **args __attribute__ ((unused)))
+-
++grub_cmd_pointer_info (grub_command_t cmd __attribute__ ((unused)),
++                       int argc __attribute__ ((unused)),
++                       char **args __attribute__ ((unused)))
+ {
+-  grub_efi_mouse_state cur;
+-  int x = 0, y = 0, z = 0;
+-  grub_efi_uintn_t i;
+-  grub_efi_mouse_prot_t *mouse = NULL;
+-
+-  mouse = grub_efi_mouse_prot_init ();
+-  if (!mouse)
+-    return grub_error (GRUB_ERR_BAD_OS, "mouse not found.\n");
+-  grub_printf ("Press [1] to exit.\n");
+-  while (1)
+-  {
+-    if (grub_getkey_noblock () == '1')
+-      break;
+-    for (i = 0; i < mouse->count; i++)
++  struct grub_pointer_state state;
++  grub_size_t i;
++
++  scanned = 0;
++  scan_devices ();
++  update_screen_size ();
++
++  grub_printf ("Pointer devices: %u\n", (unsigned) num_devices);
++  for (i = 0; i < num_devices; i++)
+     {
+-      efi_call_2 (mouse->mouse[i]->get_state, mouse->mouse[i], &cur);
+-      if (grub_memcmp (&cur, &no_move, sizeof (grub_efi_mouse_state)) != 0)
+-      {
+-        x = mouse_div (cur.x, mouse->mouse[i]->mode->x);
+-        y = mouse_div (cur.y, mouse->mouse[i]->mode->y);
+-        z = mouse_div (cur.z, mouse->mouse[i]->mode->z);
+-        grub_printf ("[ID=%d] X=%d Y=%d Z=%d L=%d R=%d\n",
+-                     (int)i, x, y, z, cur.left, cur.right);
+-      }
++      void *protocol = device_protocol (&devices[i]);
++
++      if (!protocol)
++        {
++          grub_printf ("  [%u] removed\n", (unsigned) i);
++          continue;
++        }
++      if (devices[i].absolute)
++        {
++          grub_efi_absolute_pointer_protocol_t *p = protocol;
++          grub_printf ("  [%u] absolute x=%llu..%llu y=%llu..%llu attr=0x%x\n",
++                       (unsigned) i,
++                       p->mode ? (unsigned long long) p->mode->min_x : 0ULL,
++                       p->mode ? (unsigned long long) p->mode->max_x : 0ULL,
++                       p->mode ? (unsigned long long) p->mode->min_y : 0ULL,
++                       p->mode ? (unsigned long long) p->mode->max_y : 0ULL,
++                       p->mode ? (unsigned) p->mode->attributes : 0U);
++        }
++      else
++        {
++          grub_efi_simple_pointer_protocol_t *p = protocol;
++          grub_printf ("  [%u] relative resolution x=%llu y=%llu z=%llu\n",
++                       (unsigned) i,
++                       p->mode ? (unsigned long long) p->mode->x : 0ULL,
++                       p->mode ? (unsigned long long) p->mode->y : 0ULL,
++                       p->mode ? (unsigned long long) p->mode->z : 0ULL);
++        }
++    }
++  grub_printf ("Screen: %ux%u, pointer_speed=%d\n", screen_width, screen_height,
++               env_int ("pointer_speed", 100, 10, 1000));
++  grub_printf ("Move the pointer or click; press any key to exit.\n");
++  grub_refresh ();
++
++  while (grub_getkey_noblock () == GRUB_TERM_NO_KEY)
++    {
++      if (efi_pointer_poll (&state))
++        {
++          grub_printf ("x=%d y=%d wheel=%d buttons=0x%x pressed=0x%x released=0x%x\n",
++                       state.x, state.y, state.wheel, state.buttons,
++                       state.pressed, state.released);
++          grub_refresh ();
++        }
+     }
+-    grub_refresh ();
+-  }
+-  grub_free (mouse->mouse);
+-  grub_free (mouse);
+   return GRUB_ERR_NONE;
+ }
+-static grub_command_t cmd;
+-#endif
++
++static grub_command_t cmd_pointer_info;
+ 
+ static struct grub_term_input grub_mouse_term_input =
+ {
+@@ -245,16 +606,19 @@ static struct grub_term_input grub_mouse_term_input =
+ GRUB_MOD_INIT(mouse)
+ {
+   grub_term_register_input ("mouse", &grub_mouse_term_input);
+-#ifdef MOUSE_DEBUG
+-  cmd = grub_register_command ("mouse_test", grub_cmd_mouse_test, 0,
+-                               N_("UEFI mouse test."));
+-#endif
++  grub_pointer_source = &efi_pointer_source;
++  cmd_pointer_info = grub_register_command ("pointer_info", grub_cmd_pointer_info,
++                                            0, N_("Show UEFI pointer devices and live state."));
+ }
+ 
+ GRUB_MOD_FINI(mouse)
+ {
++  grub_unregister_command (cmd_pointer_info);
++  if (grub_pointer_source == &efi_pointer_source)
++    grub_pointer_source = NULL;
+   grub_term_unregister_input (&grub_mouse_term_input);
+-#ifdef MOUSE_DEBUG
+-  grub_unregister_command (cmd);
+-#endif
++  grub_free (devices);
++  devices = NULL;
++  num_devices = 0;
++  scanned = 0;
+ }
+diff --git a/grub-core/video/efi_gop.c b/grub-core/video/efi_gop.c
+index 7f9d1c2..69db4b9 100644
+--- a/grub-core/video/efi_gop.c
++++ b/grub-core/video/efi_gop.c
+@@ -536,6 +536,39 @@ grub_video_gop_swap_buffers (void)
+   return GRUB_ERR_NONE;
+ }
+ 
++/* Copy one rectangle of the shadow buffer to the screen.  Moving the mouse
++   pointer only touches a few small rectangles, so a full-screen Blt per
++   pointer update would make it stutter on large resolutions.  */
++static grub_err_t
++grub_video_gop_swap_buffers_rect (int x, int y, unsigned int width,
++				  unsigned int height)
++{
++  grub_int64_t x1 = x, y1 = y;
++  grub_int64_t x2 = x1 + width, y2 = y1 + height;
++
++  if (!framebuffer.offscreen)
++    return GRUB_ERR_NONE;	/* Drawing goes straight to the screen.  */
++
++  if (x1 < 0)
++    x1 = 0;
++  if (y1 < 0)
++    y1 = 0;
++  if (x2 > framebuffer.mode_info.width)
++    x2 = framebuffer.mode_info.width;
++  if (y2 > framebuffer.mode_info.height)
++    y2 = framebuffer.mode_info.height;
++  if (x2 <= x1 || y2 <= y1)
++    return GRUB_ERR_NONE;
++
++  efi_call_10 (gop->blt, gop, framebuffer.offscreen,
++	       GRUB_EFI_BLT_BUFFER_TO_VIDEO,
++	       (grub_efi_uintn_t) x1, (grub_efi_uintn_t) y1,
++	       (grub_efi_uintn_t) x1, (grub_efi_uintn_t) y1,
++	       (grub_efi_uintn_t) (x2 - x1), (grub_efi_uintn_t) (y2 - y1),
++	       framebuffer.mode_info.width * 4);
++  return GRUB_ERR_NONE;
++}
++
+ static grub_err_t
+ grub_video_gop_set_active_render_target (struct grub_video_render_target *target)
+ {
+@@ -611,7 +644,11 @@ static struct grub_video_adapter grub_video_gop_adapter =
+ GRUB_MOD_INIT(efi_gop)
+ {
+   if (check_protocol ())
+-    grub_video_register (&grub_video_gop_adapter);
++    {
++      grub_video_register (&grub_video_gop_adapter);
++      grub_video_swap_rect_adapter = &grub_video_gop_adapter;
++      grub_video_swap_rect_hook = grub_video_gop_swap_buffers_rect;
++    }
+ }
+ 
+ GRUB_MOD_FINI(efi_gop)
+@@ -621,6 +658,11 @@ GRUB_MOD_FINI(efi_gop)
+       efi_call_2 (gop->set_mode, gop, old_mode);
+       restore_needed = 0;
+     }
++  if (grub_video_swap_rect_adapter == &grub_video_gop_adapter)
++    {
++      grub_video_swap_rect_hook = 0;
++      grub_video_swap_rect_adapter = 0;
++    }
+   if (gop)
+     grub_video_unregister (&grub_video_gop_adapter);
+ }
+diff --git a/grub-core/video/video.c b/grub-core/video/video.c
+index 9834241..6f6179c 100644
+--- a/grub-core/video/video.c
++++ b/grub-core/video/video.c
+@@ -375,6 +375,24 @@ grub_video_swap_buffers (void)
+   return grub_video_adapter_active->swap_buffers ();
+ }
+ 
++grub_video_adapter_t grub_video_swap_rect_adapter;
++grub_err_t (*grub_video_swap_rect_hook) (int x, int y, unsigned int width,
++					 unsigned int height);
++
++grub_err_t
++grub_video_swap_buffers_rect (int x, int y, unsigned int width,
++			      unsigned int height)
++{
++  if (! grub_video_adapter_active)
++    return grub_error (GRUB_ERR_BAD_DEVICE, "no video mode activated");
++
++  if (! grub_video_swap_rect_hook
++      || grub_video_adapter_active != grub_video_swap_rect_adapter)
++    return GRUB_ERR_NOT_IMPLEMENTED_YET;
++
++  return grub_video_swap_rect_hook (x, y, width, height);
++}
++
+ /* Create new render target.  */
+ grub_err_t
+ grub_video_create_render_target (struct grub_video_render_target **result,
+diff --git a/include/grub/gfxmenu_view.h b/include/grub/gfxmenu_view.h
+index 56c0d17..83a6eae 100644
+--- a/include/grub/gfxmenu_view.h
++++ b/include/grub/gfxmenu_view.h
+@@ -63,6 +63,8 @@ void
+ grub_gfxmenu_set_chosen_entry (int entry, void *data);
+ void
+ grub_gfxmenu_scroll_chosen_entry (void *data, int diren);
++int
++grub_gfxmenu_pointer_move (void *data, int x, int y, int visible);
+ 
+ grub_err_t grub_font_draw_string (const char *str,
+ 				  grub_font_t font,
+@@ -123,6 +125,14 @@ struct grub_gfxmenu_view
+   int first_timeout;
+ 
+   int *menu_title_offset;
++
++  /* Mouse pointer, hotspot at (pointer_x, pointer_y).  */
++  int pointer_visible;
++  int pointer_x;
++  int pointer_y;
++  int pointer_shape;
++  int pointer_size;
++  struct grub_video_bitmap *pointer_bitmaps[2];
+ };
+ 
+ #endif /* ! GRUB_GFXMENU_VIEW_HEADER */
+diff --git a/include/grub/gui.h b/include/grub/gui.h
+index 3657623..cfeb594 100644
+--- a/include/grub/gui.h
++++ b/include/grub/gui.h
+@@ -69,6 +69,9 @@ struct grub_gui_list_ops
+                          grub_gfxmenu_view_t view);
+   void (*refresh_list) (void *self,
+                         grub_gfxmenu_view_t view);
++  /* Menu entry drawn at X/Y, in the coordinates of the parent container,
++     or -1.  */
++  int (*entry_at) (void *self, int x, int y);
+ };
+ 
+ struct grub_gui_progress_ops
+diff --git a/include/grub/menu_viewer.h b/include/grub/menu_viewer.h
+index f068af9..20a28b1 100644
+--- a/include/grub/menu_viewer.h
++++ b/include/grub/menu_viewer.h
+@@ -35,6 +35,9 @@ struct grub_menu_viewer
+   void (*print_timeout) (int timeout, void *data);
+   void (*clear_timeout) (void *data);
+   void (*fini) (void *fini);
++  /* Optional pointer support: draw (or hide) the pointer with its hotspot
++     at X/Y and return the entry under it, or -1.  */
++  int (*pointer_move) (void *data, int x, int y, int visible);
+ };
+ 
+ void grub_menu_register_viewer (struct grub_menu_viewer *viewer);
+diff --git a/include/grub/pointer.h b/include/grub/pointer.h
+new file mode 100644
+index 0000000..0803b6f
+--- /dev/null
++++ b/include/grub/pointer.h
+@@ -0,0 +1,60 @@
++/* pointer.h - Mouse/touch pointer interface used by the graphical menu.  */
++/*
++ *  Pointer support for the Ventoy GRUB graphical menu (WinSlim).
++ *
++ *  This file is free software: you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation, either version 3 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This file is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this file.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef GRUB_POINTER_HEADER
++#define GRUB_POINTER_HEADER 1
++
++#include <grub/types.h>
++
++#define GRUB_POINTER_BUTTON_LEFT	1
++#define GRUB_POINTER_BUTTON_RIGHT	2
++
++/* State returned by a pointer source.  Coordinates are screen pixels of the
++   current video mode and point at the pointer hotspot.  */
++struct grub_pointer_state
++{
++  int x;
++  int y;
++  /* Nonzero when X/Y changed since the previous poll.  */
++  int moved;
++  /* Wheel notches since the previous poll; positive scrolls down.  */
++  int wheel;
++  /* Buttons currently held, and edges seen since the previous poll.  */
++  unsigned buttons;
++  unsigned pressed;
++  unsigned released;
++};
++
++struct grub_pointer_source
++{
++  /* Read every pointer device.  Returns nonzero when STATE reports any
++     activity (movement, wheel or button edge).  */
++  int (*poll) (struct grub_pointer_state *state);
++};
++
++/* Provided by the platform pointer driver (EFI "mouse" module) and consumed
++   by the menu.  Both live in the normal module so that every user can link
++   against them.  */
++extern struct grub_pointer_source *grub_pointer_source;
++
++/* Nonzero while the menu loop itself reads the pointer.  The "mouse"
++   terminal input stays quiet meanwhile so that events are not consumed
++   twice.  */
++extern int grub_pointer_menu_active;
++
++#endif /* ! GRUB_POINTER_HEADER */
+diff --git a/include/grub/video.h b/include/grub/video.h
+index 52c3fd7..525e399 100644
+--- a/include/grub/video.h
++++ b/include/grub/video.h
+@@ -521,6 +521,22 @@ grub_err_t grub_video_scroll (grub_video_color_t color, int dx, int dy);
+ 
+ grub_err_t EXPORT_FUNC (grub_video_swap_buffers) (void);
+ 
++/* Present only the given rectangle of the back buffer.  Returns
++   GRUB_ERR_NONE when done, or GRUB_ERR_NOT_IMPLEMENTED_YET without touching
++   the screen (and without setting grub_errno) when the active adapter has
++   no partial update; callers must then fall back to
++   grub_video_swap_buffers ().  */
++grub_err_t grub_video_swap_buffers_rect (int x, int y,
++					 unsigned int width,
++					 unsigned int height);
++
++/* Registered by adapters able to present a single rectangle.  The hook is
++   used only while ADAPTER is the active one.  */
++extern grub_video_adapter_t grub_video_swap_rect_adapter;
++extern grub_err_t (*grub_video_swap_rect_hook) (int x, int y,
++						unsigned int width,
++						unsigned int height);
++
+ grub_err_t EXPORT_FUNC (grub_video_create_render_target) (struct grub_video_render_target **result,
+ 							  unsigned int width,
+ 							  unsigned int height,

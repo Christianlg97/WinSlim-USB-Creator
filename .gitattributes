@@ -4,6 +4,9 @@
 *.ps1 text eol=crlf
 *.sh text eol=lf
 /WinSlimUsbCreator/vendor/*.tar.gz -text
+# Fuentes de la compilacion de Ventoy (parches, cfg, Dockerfile): se usan desde
+# Linux/WSL y deben conservar LF. Los binarios (.cur, .png) se detectan solos.
+/WinSlimUsbCreator/ventoy-winslim/** text=auto eol=lf
 
 # Recursos binarios imprescindibles que puedan superar el limite de 100 MiB
 # de GitHub. Git LFS se aplica solo a estos formatos dentro de vendor.

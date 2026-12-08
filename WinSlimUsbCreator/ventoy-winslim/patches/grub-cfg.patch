@@ -1,0 +1,42 @@
+diff --git a/grub/grub.cfg b/grub/grub.cfg
+index 4d530b8..38e0de9 100644
+--- a/grub/grub.cfg
++++ b/grub/grub.cfg
+@@ -2622,6 +2622,26 @@ fi
+ #Update Secure Boot Policy
+ vt_update_sb_policy
+ 
++#WinSlim: mouse pointer support. Hand over to the pointer-enabled GRUB built
++#from this same Ventoy release; it runs this grub.cfg again with
++#vtoy_pointer_grub set. Skipped with the strict Secure Boot policy, which only
++#starts signed images; on any failure this GRUB just goes on.
++if [ "$grub_platform" = "efi" -a -z "$vtoy_pointer_grub" -a "$vtoy_dev" != "tftp" ]; then
++    if [ "$VTOY_SECURE_BOOT_POLICY" != "1" ]; then
++        if [ "$grub_cpu" = "x86_64" ]; then
++            set vtPointerEfi=$vtoy_efi_part/grub/pointer/grubx64.efi
++        elif [ "$grub_cpu" = "i386" ]; then
++            set vtPointerEfi=$vtoy_efi_part/grub/pointer/grubia32.efi
++        fi
++        if [ -n "$vtPointerEfi" -a -f "$vtPointerEfi" ]; then
++            chainloader "$vtPointerEfi"
++            boot
++            clear
++        fi
++        unset vtPointerEfi
++    fi
++fi
++
+ 
+ if [ -n "$VTOY_MENU_LANGUAGE" ]; then
+     vt_init_menu_lang "$VTOY_MENU_LANGUAGE"
+@@ -2704,6 +2724,10 @@ fi
+ if [ "$grub_platform" = "efi" ]; then
+     set mouse_delta=4000
+     # terminal_input --append mouse
++    #WinSlim: outside the menu a click answers prompts (left Enter, right Esc).
++    if [ -n "$vtoy_pointer_grub" ]; then
++        terminal_input --append mouse
++    fi
+ fi
+ 
+ if [ -n "$VTOY_DEFAULT_KBD_LAYOUT" ]; then

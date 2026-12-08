@@ -37,15 +37,24 @@ try {
     Write-Host "Windows SDK: $sdkRoot"
 
     Write-Step 'Comprobando Rust'
-    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    # rustup respeta CARGO_HOME si esta definido; si no, usa %USERPROFILE%\.cargo.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $cargoBin = Join-Path $cargoHome 'bin'
     $rustup = Join-Path $cargoBin 'rustup.exe'
     if (-not (Test-Path $rustup)) {
         Write-Host 'Rust no esta instalado. Descargando rustup oficial...' -ForegroundColor Yellow
-        $installer = Join-Path $env:TEMP 'winslim-rustup-init.exe'
+        # rustup-init decide que hacer por el nombre de su ejecutable: solo instala si
+        # empieza por "rustup-init"; con otro nombre se comporta como un proxy y falla
+        # ("unknown proxy name"). Por eso se guarda con su nombre en una carpeta propia.
+        $installerDir = Join-Path $env:TEMP 'winslim-rustup'
+        New-Item -ItemType Directory -Force -Path $installerDir | Out-Null
+        $installer = Join-Path $installerDir 'rustup-init.exe'
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         Invoke-WebRequest -Uri 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' -OutFile $installer -UseBasicParsing
         & $installer -y --default-host x86_64-pc-windows-msvc --default-toolchain stable --profile minimal --no-modify-path
-        if ($LASTEXITCODE -ne 0) { Fail "La instalacion de Rust fallo. Codigo: $LASTEXITCODE" }
+        $installExit = $LASTEXITCODE
+        Remove-Item -LiteralPath $installerDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($installExit -ne 0) { Fail "La instalacion de Rust fallo. Codigo: $installExit" }
         if (-not (Test-Path $rustup)) { Fail 'Rust se instalo, pero rustup no aparecio en el perfil.' }
     }
     $installed = @(& $rustup toolchain list)
