@@ -78,6 +78,9 @@ const ISO_ALREADY_DOWNLOADED_MESSAGE: &str = "La última ISO ya está descargada
 const ISO_ALREADY_VERIFIED_MESSAGE: &str =
     "La ISO ya estaba descargada y se ha verificado su integridad.";
 const DOWNLOAD_COMPLETED_MESSAGE: &str = "Descarga completada y verificada.";
+/// El MD5 de referencia es el del RSS de SourceForge o, para una ISO publicada solo
+/// en Internet Archive, el que calcula Internet Archive.
+const MD5_MISMATCH_MESSAGE: &str = "La suma MD5 de la descarga no coincide con la publicada. Se ha descartado la descarga; vuelve a iniciarla para repetirla.";
 const ISO_VERIFIED_MESSAGE: &str = "Integridad de la ISO verificada.";
 const VERIFICATION_CANCELLED_MESSAGE: &str =
     "Verificación cancelada. La ISO descargada no se ha modificado.";
@@ -88,6 +91,9 @@ struct DownloadedIso {
     path: PathBuf,
     /// Ya estaba descargada: solo se verificó, no se descargó nada.
     reused: bool,
+    /// Servidor de la descarga directa que aportó datos (`None` si no se descargó
+    /// nada o todo vino de la descarga alternativa).
+    source: Option<DirectSource>,
 }
 /// A partir de este tamaño la ISO se descarga por tramos y desde varias fuentes.
 const PARALLEL_MIN_BYTES: u64 = 64 * 1024 * 1024;
@@ -123,18 +129,68 @@ fn commit_download(download_state: &AtomicU8) -> Result<(), String> {
 }
 
 const RSS: &str = "https://sourceforge.net/projects/winslim11-isos/rss?path=/";
-const ALTERNATIVE_RELEASE_API: &str =
-    "https://api.github.com/repos/Christianlg97/WinSlim_Mirroring/releases/tags/Latest_Mirror_URL";
-const ALTERNATIVE_RELEASE_TAG: &str = "Latest_Mirror_URL";
-const MAIN_SERVER_UNAVAILABLE_MESSAGE: &str =
-    "La ISO no está disponible en el servidor principal. Prueba con la descarga alternativa.";
-#[derive(Clone)]
+/// Releases de WinSlim_Mirroring que publican los enlaces de descarga, cada una con un
+/// único enlace `https://` en sus notas. Se identifican por su etiqueta.
+const MIRROR_RELEASES_API: &str =
+    "https://api.github.com/repos/Christianlg97/WinSlim_Mirroring/releases?per_page=100";
+/// Descarga alternativa (Google Drive): el botón la abre en el navegador.
+const ALTERNATIVE_RELEASE_TAG: &str = "Gdrive";
+/// Internet Archive: respaldo de SourceForge en la descarga directa.
+const ARCHIVE_RELEASE_TAG: &str = "IArchive";
+const ARCHIVE_METADATA_API: &str = "https://archive.org/metadata";
+/// Una consulta correcta de las releases se reutiliza este tiempo: cada comprobación
+/// de servidores lee las dos a la vez y GitHub admite 60 consultas por hora sin
+/// autenticar.
+const MIRROR_RELEASES_CACHE: Duration = Duration::from_secs(60);
+const ARCHIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const DIRECT_UNAVAILABLE_MESSAGE: &str =
+    "La ISO no está disponible para descarga directa. Prueba con la descarga alternativa.";
+const ARCHIVE_FALLBACK_MESSAGE: &str =
+    "SourceForge no está disponible: ISO más reciente encontrada en Internet Archive.";
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Iso {
     name: String,
+    /// Enlace `/download` de SourceForge. Vacío si la ISO no está en SourceForge
+    /// (ISO local o publicada solo en Internet Archive).
     url: String,
     size: u64,
     md5: Option<String>,
     published: u64,
+    /// Enlace de la release `IArchive` comprobado para esta misma ISO.
+    archive_url: Option<String>,
+}
+
+/// Servidor de la descarga directa (en la aplicación). Internet Archive solo se usa
+/// cuando SourceForge no ofrece la ISO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectSource {
+    SourceForge,
+    InternetArchive,
+}
+
+impl DirectSource {
+    /// Valor de `server-availability` en la interfaz (`-1` sin descarga directa).
+    fn ui_value(self) -> i32 {
+        match self {
+            Self::SourceForge => 1,
+            Self::InternetArchive => 2,
+        }
+    }
+
+    fn log_name(self) -> &'static str {
+        match self {
+            Self::SourceForge => "sourceforge",
+            Self::InternetArchive => "internet_archive",
+        }
+    }
+}
+
+/// ISO que ofrece la descarga directa y servidor que la sirve.
+#[derive(Debug)]
+struct DirectIso {
+    iso: Iso,
+    source: DirectSource,
 }
 
 #[derive(Clone, Deserialize)]
@@ -177,7 +233,8 @@ struct Volume {
 struct State {
     iso: Option<Iso>,
     local_iso: Option<PathBuf>,
-    // Última ISO localizada en SourceForge. «Descartar ISO local» vuelve a ella.
+    // Última ISO localizada en línea (SourceForge o Internet Archive). «Descartar ISO
+    // local» vuelve a ella.
     remote_iso: Option<Iso>,
     disks: Vec<Disk>,
     selected: Option<u32>,
@@ -507,13 +564,53 @@ fn fetch_latest() -> Result<Iso, String> {
     Ok(iso)
 }
 
-#[derive(Deserialize)]
-struct AlternativeRelease {
+#[derive(Clone, Deserialize)]
+struct MirrorRelease {
     tag_name: String,
     body: Option<String>,
 }
 
-fn alternative_link_from_notes(notes: &str) -> Result<url::Url, String> {
+/// Última consulta correcta de las releases de WinSlim_Mirroring.
+static MIRROR_RELEASES: Mutex<Option<(Instant, Vec<MirrorRelease>)>> = Mutex::new(None);
+
+/// Releases de WinSlim_Mirroring en una sola petición, reutilizada durante
+/// `MIRROR_RELEASES_CACHE`. El bloqueo se mantiene durante la consulta para que las
+/// comprobaciones simultáneas de Drive e Internet Archive hagan una sola petición.
+fn mirror_releases() -> Result<Vec<MirrorRelease>, String> {
+    let mut cache = MIRROR_RELEASES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((fetched, releases)) = cache.as_ref() {
+        if fetched.elapsed() < MIRROR_RELEASES_CACHE {
+            return Ok(releases.clone());
+        }
+    }
+    log_event(format!(
+        "INFO etapa=consultar_releases url={MIRROR_RELEASES_API}"
+    ));
+    let response = ureq::get(MIRROR_RELEASES_API)
+        .set("User-Agent", "WinSlimUsbCreator/0.1")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(15))
+        .call()
+        .map_err(|error| format!("No se pudieron consultar las releases de GitHub: {error}"))?;
+    let releases: Vec<MirrorRelease> = serde_json::from_reader(response.into_reader())
+        .map_err(|error| format!("La respuesta de GitHub no es válida: {error}"))?;
+    *cache = Some((Instant::now(), releases.clone()));
+    Ok(releases)
+}
+
+/// Único enlace HTTPS de las notas de la release con la etiqueta `tag`.
+fn fetch_release_link(tag: &str) -> Result<url::Url, String> {
+    let releases = mirror_releases()?;
+    let release = releases
+        .iter()
+        .find(|release| release.tag_name == tag)
+        .ok_or_else(|| format!("GitHub no tiene la release «{tag}»"))?;
+    release_link_from_notes(release.body.as_deref().unwrap_or(""))
+}
+
+fn release_link_from_notes(notes: &str) -> Result<url::Url, String> {
     let mut selected = None;
     for (start, _) in notes.match_indices("https://") {
         // match_indices devuelve la coincidencia, no el resto de la URL.
@@ -543,22 +640,12 @@ fn alternative_link_from_notes(notes: &str) -> Result<url::Url, String> {
     })
 }
 
+/// Enlace de la descarga alternativa (release `Gdrive`).
 fn fetch_alternative_link() -> Result<url::Url, String> {
     log_event(format!(
-        "INFO etapa=consultar_descarga_alternativa url={ALTERNATIVE_RELEASE_API}"
+        "INFO etapa=consultar_descarga_alternativa release={ALTERNATIVE_RELEASE_TAG}"
     ));
-    let response = ureq::get(ALTERNATIVE_RELEASE_API)
-        .set("User-Agent", "WinSlimUsbCreator/0.1")
-        .set("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(15))
-        .call()
-        .map_err(|error| format!("No se pudo consultar la release de GitHub: {error}"))?;
-    let release: AlternativeRelease = serde_json::from_reader(response.into_reader())
-        .map_err(|error| format!("La respuesta de GitHub no es válida: {error}"))?;
-    if release.tag_name != ALTERNATIVE_RELEASE_TAG {
-        return Err("GitHub devolvió una release distinta de la esperada".into());
-    }
-    alternative_link_from_notes(release.body.as_deref().unwrap_or(""))
+    fetch_release_link(ALTERNATIVE_RELEASE_TAG)
 }
 
 fn fetch_available_alternative_link() -> Result<url::Url, String> {
@@ -606,8 +693,176 @@ fn alternative_availability() -> i32 {
     }
 }
 
-/// Marca el servidor principal como no disponible y comprueba si queda la alternativa.
-fn report_main_server_failure(weak: slint::Weak<MainWindow>) -> bool {
+#[derive(Deserialize)]
+struct ArchiveFiles {
+    #[serde(default)]
+    result: Vec<ArchiveFile>,
+}
+
+#[derive(Deserialize)]
+struct ArchiveFile {
+    name: String,
+    size: Option<String>,
+    md5: Option<String>,
+    mtime: Option<String>,
+}
+
+/// Item y archivo de un enlace `https://archive.org/download/<item>/<archivo>`. Solo
+/// se admiten `[A-Za-z0-9._-]` (los que usa `InternetArchive_Upload_ISO.cmd`), así que
+/// no hay nada que decodificar.
+fn archive_item_and_file(link: &url::Url) -> Result<(String, String), String> {
+    let valid = |segment: &str| {
+        !segment.is_empty()
+            && !segment.starts_with('.')
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    let segments = link
+        .path_segments()
+        .map(|segments| segments.collect::<Vec<_>>())
+        .unwrap_or_default();
+    match (link.host_str().unwrap_or(""), segments.as_slice()) {
+        ("archive.org" | "www.archive.org", ["download", item, file])
+            if valid(item) && valid(file) =>
+        {
+            Ok(((*item).to_owned(), (*file).to_owned()))
+        }
+        _ => Err(format!(
+            "El enlace de Internet Archive no tiene la forma https://archive.org/download/<item>/<archivo>: {link}"
+        )),
+    }
+}
+
+/// ISO del enlace `link` según los metadatos de su item (`files`): Internet Archive
+/// calcula el tamaño y el MD5 de cada archivo subido, y solo el dueño del item puede
+/// cambiarlo.
+fn archive_iso_from_files(link: &url::Url, files: ArchiveFiles) -> Result<Iso, String> {
+    let (item, name) = archive_item_and_file(link)?;
+    let lower = name.to_ascii_lowercase();
+    if !lower.starts_with("winslim") || !lower.ends_with(".iso") {
+        return Err(format!(
+            "El enlace de Internet Archive no es una ISO de WinSlim: {name}"
+        ));
+    }
+    let file = files
+        .result
+        .into_iter()
+        .find(|file| file.name == name)
+        .ok_or_else(|| format!("Internet Archive no tiene {name} en el item {item}"))?;
+    let size = file
+        .size
+        .as_deref()
+        .and_then(|size| size.parse::<u64>().ok())
+        .filter(|&size| size >= 100_000_000)
+        .ok_or_else(|| format!("Internet Archive no publica un tamaño válido de {name}"))?;
+    let md5 = file
+        .md5
+        .filter(|hash| hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("Internet Archive no publica el MD5 de {name}"))?
+        .to_ascii_lowercase();
+    Ok(Iso {
+        name,
+        url: String::new(),
+        size,
+        md5: Some(md5),
+        published: file
+            .mtime
+            .as_deref()
+            .and_then(|mtime| mtime.parse().ok())
+            .unwrap_or(0),
+        archive_url: Some(link.to_string()),
+    })
+}
+
+/// ISO publicada en la release `IArchive`, con su tamaño y MD5 en Internet Archive.
+fn fetch_archive_iso() -> Result<Iso, String> {
+    let link = fetch_release_link(ARCHIVE_RELEASE_TAG)?;
+    let (item, _) = archive_item_and_file(&link)?;
+    let url = format!("{ARCHIVE_METADATA_API}/{item}/files");
+    log_event(format!("INFO etapa=consultar_internet_archive url={url}"));
+    let response = ureq::builder()
+        .timeout_connect(ARCHIVE_CONNECT_TIMEOUT)
+        .timeout_read(ARCHIVE_READ_TIMEOUT)
+        .build()
+        .get(&url)
+        .set("User-Agent", "WinSlimUsbCreator/0.1")
+        .call()
+        .map_err(|error| http_error("consultar Internet Archive", error))?;
+    let files: ArchiveFiles = serde_json::from_reader(response.into_reader())
+        .map_err(|error| format!("La respuesta de Internet Archive no es válida: {error}"))?;
+    archive_iso_from_files(&link, files)
+}
+
+/// Mismo archivo: mismo nombre y tamaño y, si ambos lo publican, mismo MD5.
+fn same_iso(a: &Iso, b: &Iso) -> bool {
+    a.name == b.name
+        && a.size == b.size
+        && match (&a.md5, &b.md5) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        }
+}
+
+/// Descarga directa desde Internet Archive, respaldo de SourceForge. Si la ISO de la
+/// release `IArchive` es la misma que lista SourceForge (`listed`), devuelve esa con el
+/// enlace de Internet Archive; si es otra o SourceForge no listó ninguna, la de
+/// Internet Archive.
+fn locate_archive_iso(listed: Option<&Iso>) -> Result<Iso, String> {
+    let archived = fetch_archive_iso()?;
+    let link = archived.archive_url.clone().unwrap_or_default();
+    check_download_available_at(
+        &link,
+        &archived,
+        ARCHIVE_CONNECT_TIMEOUT,
+        ARCHIVE_READ_TIMEOUT,
+    )?;
+    Ok(match listed {
+        Some(iso) if same_iso(iso, &archived) => Iso {
+            archive_url: Some(link),
+            ..iso.clone()
+        },
+        _ => archived,
+    })
+}
+
+/// Comprueba la descarga directa de la última ISO: SourceForge con la ISO de su RSS
+/// (`listed`, con los reintentos de `confirm_download_available`) y, si su RSS no da
+/// ninguna o no la sirve, Internet Archive. Si ninguno la sirve devuelve el error de
+/// SourceForge.
+fn check_direct_download(listed: &Result<Iso, String>) -> Result<DirectIso, String> {
+    let sourceforge_error = match listed {
+        Ok(iso) => match confirm_download_available(iso) {
+            Ok(()) => {
+                return Ok(DirectIso {
+                    iso: iso.clone(),
+                    source: DirectSource::SourceForge,
+                })
+            }
+            Err(error) => error,
+        },
+        Err(error) => error.clone(),
+    };
+    log_event(format!(
+        "WARNING etapa=comprobar_servidor servidor=sourceforge iso_disponible=false detalle={sourceforge_error}"
+    ));
+    match locate_archive_iso(listed.as_ref().ok()) {
+        Ok(iso) => Ok(DirectIso {
+            iso,
+            source: DirectSource::InternetArchive,
+        }),
+        Err(error) => {
+            log_event(format!(
+                "WARNING etapa=comprobar_servidor servidor=internet_archive iso_disponible=false detalle={error}"
+            ));
+            Err(sourceforge_error)
+        }
+    }
+}
+
+/// Ni SourceForge ni Internet Archive ofrecen la ISO: marca la descarga directa como no
+/// disponible y comprueba si queda la alternativa. Devuelve si está disponible.
+fn report_direct_unavailable(weak: slint::Weak<MainWindow>) -> bool {
     ui(weak.clone(), |window| {
         window.set_server_availability(0);
         window.set_alternative_availability(0);
@@ -643,7 +898,7 @@ fn next_step(state: &Mutex<State>) -> &'static str {
     }
 }
 
-/// Muestra en el paso 01 la ISO de SourceForge `iso`: lista para el paso 02 si ya está
+/// Muestra en el paso 01 la ISO en línea `iso`: lista para el paso 02 si ya está
 /// en la carpeta de descargas, o pendiente de descargar si no. Con `availability_pending`
 /// los indicadores de los servidores quedan en «Conectando…» hasta la comprobación.
 /// Devuelve si la ISO ya estaba descargada.
@@ -713,7 +968,7 @@ fn show_found_iso(weak: &slint::Weak<MainWindow>, state: &Arc<Mutex<State>>, iso
     show_remote_iso(weak, state, iso, true)
 }
 
-/// Deja en el paso 01 la ISO de SourceForge `iso`, guardada en `path`, lista para el
+/// Deja en el paso 01 la ISO en línea `iso`, guardada en `path`, lista para el
 /// paso 02 (tras descargarla o al comprobar que ya estaba descargada).
 fn show_downloaded_iso(
     weak: &slint::Weak<MainWindow>,
@@ -858,6 +1113,7 @@ fn parse_latest(xml: &str) -> Result<Iso, String> {
             size,
             md5,
             published,
+            archive_url: None,
         });
     }
     choices
@@ -1021,20 +1277,23 @@ fn show_download_outcome(
     outcome: DownloadOutcome,
 ) -> String {
     let (path, summary, downloaded_now) = match outcome {
-        DownloadOutcome::AlreadyPresent(path) => (path, ISO_ALREADY_DOWNLOADED_MESSAGE, false),
-        DownloadOutcome::Downloaded(DownloadedIso { path, reused: true }) => {
-            (path, ISO_ALREADY_VERIFIED_MESSAGE, false)
-        }
+        DownloadOutcome::AlreadyPresent(path) => (path, ISO_ALREADY_DOWNLOADED_MESSAGE, None),
+        DownloadOutcome::Downloaded(DownloadedIso {
+            path, reused: true, ..
+        }) => (path, ISO_ALREADY_VERIFIED_MESSAGE, None),
         DownloadOutcome::Downloaded(DownloadedIso {
             path,
             reused: false,
-        }) => (path, DOWNLOAD_COMPLETED_MESSAGE, true),
+            source,
+        }) => (path, DOWNLOAD_COMPLETED_MESSAGE, Some(source)),
     };
     show_downloaded_iso(weak, state, iso, &path);
     ui(weak.clone(), move |w| {
-        if downloaded_now {
-            // La descarga ha funcionado, así que el servidor principal está disponible.
-            w.set_server_availability(1);
+        if let Some(source) = downloaded_now {
+            // La descarga ha funcionado: ese servidor de la descarga directa está disponible.
+            if let Some(source) = source {
+                w.set_server_availability(source.ui_value());
+            }
             w.set_progress(1.0);
         } else {
             w.set_progress(0.0);
@@ -1128,6 +1387,7 @@ fn download_iso_to_inner(
         return Ok(DownloadedIso {
             path: final_path,
             reused: true,
+            source: None,
         });
     }
     let part = dir.join(format!("{}.part", iso.name));
@@ -1162,6 +1422,7 @@ fn download_iso_to_inner(
             return Ok(DownloadedIso {
                 path: final_path,
                 reused: false,
+                source: segmented::direct_source(&sources),
             });
         }
     }
@@ -1215,9 +1476,11 @@ fn download_iso_to_inner(
             }
             fs::rename(&part, &final_path)
                 .map_err(|e| file_error("finalizar descarga", &final_path, e))?;
+            // Completada en una sesión anterior: no se sabe de qué servidor.
             return Ok(DownloadedIso {
                 path: final_path,
                 reused: false,
+                source: None,
             });
         }
         fs::remove_file(&part)
@@ -1229,11 +1492,15 @@ fn download_iso_to_inner(
     let mut last_update = Instant::now() - Duration::from_secs(2);
     let mut last_log = Instant::now();
     let mut attempts = 0;
+    let mut used_source = None;
     while downloaded < iso.size {
         check_download_cancellation(download_state)?;
-        status(weak.clone(), "Conectando con SourceForge…");
-        let direct_url = match resolve_download(iso) {
-            Ok(url) => url,
+        status(weak.clone(), "Conectando con el servidor de descarga…");
+        let direct_url = match resolve_direct_download(iso) {
+            Ok((url, source)) => {
+                used_source = Some(source);
+                url
+            }
             Err(error) => {
                 retry_iso_download(
                     weak.clone(),
@@ -1288,7 +1555,7 @@ fn download_iso_to_inner(
                 weak.clone(),
                 &mut attempts,
                 downloaded,
-                "SourceForge devolvió una página HTML en vez de la ISO",
+                "El servidor devolvió una página HTML en vez de la ISO",
                 download_state,
             )?;
             continue;
@@ -1310,7 +1577,7 @@ fn download_iso_to_inner(
                     weak.clone(),
                     &mut attempts,
                     downloaded,
-                    "SourceForge no confirmó la posición de reanudación de la ISO",
+                    "El servidor no confirmó la posición de reanudación de la ISO",
                     download_state,
                 )?;
                 continue;
@@ -1441,10 +1708,7 @@ fn download_iso_to_inner(
             if let Err(error) = fs::remove_file(&part) {
                 file_error("descartar descarga con MD5 incorrecto", &part, error);
             }
-            return Err(
-                "La suma MD5 no coincide con la publicada por SourceForge. Se ha descartado la descarga; vuelve a iniciarla para repetirla."
-                    .into(),
-            );
+            return Err(MD5_MISMATCH_MESSAGE.into());
         }
     }
     commit_download(download_state)?;
@@ -1462,7 +1726,28 @@ fn download_iso_to_inner(
     Ok(DownloadedIso {
         path: final_path,
         reused: false,
+        source: used_source,
     })
+}
+
+/// Enlace de la descarga de una conexión: el espejo de SourceForge o, si SourceForge
+/// no lo da (o la ISO no está allí), el de Internet Archive comprobado para esta ISO.
+fn resolve_direct_download(iso: &Iso) -> Result<(String, DirectSource), String> {
+    let sourceforge = if iso.url.is_empty() {
+        Err("La ISO no está publicada en SourceForge".to_owned())
+    } else {
+        resolve_download(iso)
+    };
+    match (sourceforge, &iso.archive_url) {
+        (Ok(url), _) => Ok((url, DirectSource::SourceForge)),
+        (Err(error), Some(url)) => {
+            log_event(format!(
+                "WARNING etapa=resolver_enlace sourceforge_no_disponible={error} usar=internet_archive"
+            ));
+            Ok((url.clone(), DirectSource::InternetArchive))
+        }
+        (Err(error), None) => Err(error),
+    }
 }
 
 fn parse_mirror_choices(html: &str) -> Vec<String> {
@@ -1556,11 +1841,29 @@ fn resolve_download(iso: &Iso) -> Result<String, String> {
 fn check_download_available(iso: &Iso) -> Result<(), String> {
     // La URL /download de SourceForge ya redirige al espejo. Resolverla con
     // otra petición duplicaba la espera y podía probar un espejo diferente.
+    check_download_available_at(
+        &iso.url,
+        iso,
+        AVAILABILITY_CONNECT_TIMEOUT,
+        AVAILABILITY_READ_TIMEOUT,
+    )
+}
+
+/// `url` sirve la ISO `iso`: pide el primer byte y comprueba tipo y tamaño.
+fn check_download_available_at(
+    url: &str,
+    iso: &Iso,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("La ISO no está publicada en este servidor".into());
+    }
     let response = ureq::builder()
-        .timeout_connect(AVAILABILITY_CONNECT_TIMEOUT)
-        .timeout_read(AVAILABILITY_READ_TIMEOUT)
+        .timeout_connect(connect_timeout)
+        .timeout_read(read_timeout)
         .build()
-        .get(&iso.url)
+        .get(url)
         .set("User-Agent", "WinSlimUsbCreator/0.1")
         .set("Accept-Encoding", "identity")
         .set("Range", "bytes=0-0")
@@ -1635,22 +1938,26 @@ fn confirm_download_available(iso: &Iso) -> Result<(), String> {
     }
 }
 
-/// Comprueba a la vez el servidor principal (`main_check`) y la descarga alternativa,
-/// que el paso 01 muestra siempre por separado. Devuelve el resultado del servidor
-/// principal y los valores de `server-availability` y `alternative-availability`.
+/// Comprueba a la vez la descarga directa (`direct_check`) y la descarga alternativa,
+/// que el paso 01 muestra siempre por separado. Devuelve el resultado de la descarga
+/// directa y los valores de `server-availability` y `alternative-availability`.
 fn check_servers(
-    main_check: impl FnOnce() -> Result<(), String>,
-) -> (Result<(), String>, i32, i32) {
+    direct_check: impl FnOnce() -> Result<DirectIso, String>,
+) -> (Result<DirectIso, String>, i32, i32) {
     thread::scope(|scope| {
         let alternative = scope.spawn(alternative_availability);
-        let check = main_check();
+        let check = direct_check();
         match &check {
-            Ok(()) => log_event("INFO etapa=comprobar_servidor iso_disponible=true".into()),
+            Ok(found) => log_event(format!(
+                "INFO etapa=comprobar_servidor iso_disponible=true servidor={} iso={}",
+                found.source.log_name(),
+                found.iso.name
+            )),
             Err(error) => log_event(format!(
                 "WARNING etapa=comprobar_servidor iso_disponible=false detalle={error}"
             )),
         }
-        let server = if check.is_ok() { 1 } else { -1 };
+        let server = check.as_ref().map_or(-1, |found| found.source.ui_value());
         (check, server, alternative.join().unwrap_or(-1))
     })
 }
@@ -1670,8 +1977,7 @@ fn start_server_check(weak: slint::Weak<MainWindow>, running: Arc<AtomicBool>) {
         let _release = Release(running);
         // Ambos estados se publican juntos: el paso 01 muestra «Conectando con los
         // servidores de descarga…» hasta tener los dos.
-        let (_, server, alternative) =
-            check_servers(|| fetch_latest().and_then(|iso| confirm_download_available(&iso)));
+        let (_, server, alternative) = check_servers(|| check_direct_download(&fetch_latest()));
         ui(weak, move |window| {
             window.set_server_availability(server);
             window.set_alternative_availability(alternative);
@@ -1781,7 +2087,7 @@ fn verify_iso_for_usb(
         return Ok(());
     }
     if !verify_file(path, iso, weak, "Verificando la integridad de la ISO", None)? {
-        // Solo las ISO de SourceForge tienen MD5; en una ISO local solo puede fallar el tamaño.
+        // Solo las ISO en línea tienen MD5; en una ISO local solo puede fallar el tamaño.
         return Err(if iso.md5.is_some() {
             discard_corrupt_download(path)
         } else {
@@ -2476,9 +2782,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let running = Arc::new(AtomicBool::new(false));
         start_server_check(weak.clone(), running.clone());
         // Cada comprobación consulta el RSS, el enlace de descarga y un espejo;
-        // con el servidor disponible bastan diez minutos sin cargar a SourceForge.
-        // Si falló (p. ej. una ISO recién subida que aún no sirve), se repite cada
-        // dos minutos para que el aviso desaparezca solo en cuanto se pueda descargar.
+        // con SourceForge disponible bastan diez minutos sin cargarle peticiones.
+        // Si falló (p. ej. una ISO recién subida que aún no sirve) o se está usando
+        // Internet Archive como respaldo, se repite cada dos minutos para que el
+        // indicador vuelva a SourceForge en cuanto se pueda descargar de allí.
         let mut ticks = 0u32;
         server_timer.start(TimerMode::Repeated, SERVER_RECHECK_INTERVAL, move || {
             ticks = ticks.wrapping_add(1);
@@ -2615,37 +2922,48 @@ fn main() -> Result<(), slint::PlatformError> {
             let state = state.clone();
             thread::spawn(move || {
                 let _guard = PanicGuard::new(&weak, &state, None);
-                let result = match fetch_latest() {
-                    Ok(iso) => {
-                        // Primero se muestra la ISO encontrada y después se confirma que se
-                        // puede descargar. Volver a buscar también renueva el indicador: si
-                        // no, seguiría mostrando el fallo de una comprobación anterior. La
-                        // confirmación se ve en el indicador del paso 01; la barra de estado
-                        // sigue en «Buscando última versión disponible…» hasta el resultado.
-                        let downloaded = show_found_iso(&weak, &state, &iso);
-                        let (check, server, alternative) =
-                            check_servers(|| confirm_download_available(&iso));
-                        ui(weak.clone(), move |w| {
-                            w.set_server_availability(server);
-                            w.set_alternative_availability(alternative);
-                        });
-                        match check {
-                            // Ya descargada: el siguiente paso no depende de los servidores.
-                            _ if downloaded => Ok(format!(
-                                "{ISO_ALREADY_DOWNLOADED_MESSAGE} {}",
-                                next_step(&state)
-                            )),
-                            Ok(()) => Ok("ISO más reciente encontrada".into()),
-                            Err(_) if alternative == 1 => {
-                                Ok(MAIN_SERVER_UNAVAILABLE_MESSAGE.into())
-                            }
-                            Err(error) => Err(error),
-                        }
-                    }
-                    Err(error) if report_main_server_failure(weak.clone()) => {
+                // Primero se muestra la ISO del RSS de SourceForge y después se confirma
+                // que se puede descargar. Volver a buscar también renueva el indicador:
+                // si no, seguiría mostrando el fallo de una comprobación anterior. La
+                // confirmación se ve en el indicador del paso 01; la barra de estado
+                // sigue en «Buscando última versión disponible…» hasta el resultado.
+                let listed = fetch_latest();
+                let downloaded = match &listed {
+                    Ok(iso) => show_found_iso(&weak, &state, iso),
+                    Err(error) => {
+                        // Sin ISO en SourceForge se busca en Internet Archive: los
+                        // indicadores quedan en «Conectando…» hasta saberlo.
                         log_event(format!("WARNING etapa=consultar_iso detalle={error}"));
-                        Ok(MAIN_SERVER_UNAVAILABLE_MESSAGE.into())
+                        ui(weak.clone(), |w| {
+                            w.set_server_availability(0);
+                            w.set_alternative_availability(0);
+                        });
+                        false
                     }
+                };
+                let (check, server, alternative) = check_servers(|| check_direct_download(&listed));
+                ui(weak.clone(), move |w| {
+                    w.set_server_availability(server);
+                    w.set_alternative_availability(alternative);
+                });
+                let result = match check {
+                    // Respaldo de Internet Archive: puede ser otra ISO que la del RSS (o
+                    // la única encontrada), así que se muestra la que se va a descargar.
+                    Ok(DirectIso {
+                        iso,
+                        source: DirectSource::InternetArchive,
+                    }) => Ok(if show_remote_iso(&weak, &state, &iso, false) {
+                        format!("{ISO_ALREADY_DOWNLOADED_MESSAGE} {}", next_step(&state))
+                    } else {
+                        ARCHIVE_FALLBACK_MESSAGE.into()
+                    }),
+                    // Ya descargada: el siguiente paso no depende de los servidores.
+                    _ if downloaded => Ok(format!(
+                        "{ISO_ALREADY_DOWNLOADED_MESSAGE} {}",
+                        next_step(&state)
+                    )),
+                    Ok(_) => Ok("ISO más reciente encontrada".into()),
+                    Err(_) if alternative == 1 => Ok(DIRECT_UNAVAILABLE_MESSAGE.into()),
                     Err(error) => Err(error),
                 };
                 finish(weak, result, state);
@@ -2671,7 +2989,21 @@ fn main() -> Result<(), slint::PlatformError> {
             let download_state = download_state.clone();
             thread::spawn(move || {
                 let _guard = PanicGuard::new(&weak, &state, Some(&download_state));
-                let result = match fetch_latest() {
+                // Misma elección que «Buscar»: la ISO de SourceForge o, si SourceForge
+                // no la ofrece, la de Internet Archive.
+                let listed = fetch_latest();
+                let located = match check_direct_download(&listed) {
+                    Ok(found) => {
+                        let server = found.source.ui_value();
+                        ui(weak.clone(), move |w| w.set_server_availability(server));
+                        Ok(found.iso)
+                    }
+                    // La ISO del RSS aún puede llegar por la descarga alternativa, que
+                    // la descarga por tramos usa como una fuente más.
+                    Err(_) if listed.is_ok() => listed,
+                    Err(error) => Err(error),
+                };
+                let result = match located {
                     Ok(iso) => check_download_cancellation(&download_state).and_then(|()| {
                         download_or_reuse(&iso, &weak, &download_state, || {
                             if download_state.load(Ordering::Acquire) == DOWNLOAD_RUNNING {
@@ -2683,9 +3015,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     Err(_) if download_state.load(Ordering::Acquire) == DOWNLOAD_CANCELLED => {
                         Err(DOWNLOAD_CANCELLED_MESSAGE.into())
                     }
-                    Err(error) if report_main_server_failure(weak.clone()) => {
+                    Err(error) if report_direct_unavailable(weak.clone()) => {
                         log_event(format!("WARNING etapa=consultar_iso detalle={error}"));
-                        Err(MAIN_SERVER_UNAVAILABLE_MESSAGE.into())
+                        Err(DIRECT_UNAVAILABLE_MESSAGE.into())
                     }
                     Err(error) => Err(error),
                 };
@@ -2826,6 +3158,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 size,
                 md5: None,
                 published: 0,
+                archive_url: None,
             };
             {
                 let mut current = lock_state(&state);
@@ -3092,7 +3425,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let state = state.clone();
             thread::spawn(move || {
                 let _guard = PanicGuard::new(&weak, &state, None);
-                // ISO de SourceForge descargada (solo esas tienen MD5) que se va a copiar.
+                // ISO en línea descargada (solo esas tienen MD5) que se va a copiar.
                 let downloaded = match &snapshot {
                     (_, Some(iso), Some(path)) if iso.md5.is_some() => {
                         Some((iso.clone(), path.clone()))
@@ -3230,16 +3563,131 @@ mod tests {
     #[test]
     fn alternative_link_is_read_from_release_notes() {
         let plain = "https://drive.google.com/file/d/example/view?usp=sharing";
-        assert_eq!(alternative_link_from_notes(plain).unwrap().as_str(), plain);
+        assert_eq!(release_link_from_notes(plain).unwrap().as_str(), plain);
         let markdown = "Descarga: [ISO](https://example.org/new.iso?x=1&y=2).";
         assert_eq!(
-            alternative_link_from_notes(markdown).unwrap().as_str(),
+            release_link_from_notes(markdown).unwrap().as_str(),
             "https://example.org/new.iso?x=1&y=2"
         );
-        assert!(alternative_link_from_notes("Solo http://example.org/file.iso").is_err());
-        assert!(alternative_link_from_notes("Sin enlace").is_err());
-        assert!(
-            alternative_link_from_notes("https://example.org/a https://example.org/b").is_err()
+        assert!(release_link_from_notes("Solo http://example.org/file.iso").is_err());
+        assert!(release_link_from_notes("Sin enlace").is_err());
+        assert!(release_link_from_notes("https://example.org/a https://example.org/b").is_err());
+    }
+
+    #[test]
+    fn archive_links_must_point_to_a_file_of_an_item() {
+        let link = |text: &str| url::Url::parse(text).unwrap();
+        assert_eq!(
+            archive_item_and_file(&link(
+                "https://archive.org/download/WinSlim11_R1.6_Rev89/WinSlim11_R1.6_Rev89.iso"
+            ))
+            .unwrap(),
+            (
+                "WinSlim11_R1.6_Rev89".to_owned(),
+                "WinSlim11_R1.6_Rev89.iso".to_owned()
+            )
+        );
+        for invalid in [
+            "https://archive.org/details/WinSlim11/WinSlim11.iso",
+            "https://archive.org/download/WinSlim11",
+            "https://archive.org/download/WinSlim11/sub/WinSlim11.iso",
+            "https://archive.org/download/WinSlim11/Win%20Slim.iso",
+            "https://archive.org/download/WinSlim11/..",
+            "https://example.org/download/WinSlim11/WinSlim11.iso",
+        ] {
+            assert!(archive_item_and_file(&link(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn archive_iso_takes_size_and_md5_from_the_item_metadata() {
+        let link =
+            url::Url::parse("https://archive.org/download/WinSlim11_Rev89/WinSlim11_Rev89.iso")
+                .unwrap();
+        let files = |json: &str| serde_json::from_str::<ArchiveFiles>(json).unwrap();
+        // Formato real de archive.org/metadata/<item>/files (tamaños como texto).
+        let metadata = r#"{"result":[
+            {"name":"WinSlim11_Rev89.iso","source":"original","size":"9357099008",
+             "md5":"102A30F5C325F18EBD93196A5798301B","mtime":"1797539077","format":"ISO Image"},
+            {"name":"WinSlim11_Rev89_files.xml","source":"original","size":null,
+             "md5":"7e121d7c230cbdf1c7a6e44c2c22c870","mtime":null}]}"#;
+        let iso = archive_iso_from_files(&link, files(metadata)).unwrap();
+        assert_eq!(iso.name, "WinSlim11_Rev89.iso");
+        assert_eq!(iso.size, 9_357_099_008);
+        assert_eq!(iso.md5.as_deref(), Some("102a30f5c325f18ebd93196a5798301b"));
+        assert_eq!(iso.published, 1_797_539_077);
+        assert!(iso.url.is_empty());
+        assert_eq!(iso.archive_url.as_deref(), Some(link.as_str()));
+        // Item inexistente, archivo sin MD5 válido o demasiado pequeño para ser la ISO.
+        for invalid in [
+            r#"{"error":"Couldn't locate item"}"#,
+            r#"{"result":[{"name":"WinSlim11_Rev89.iso","size":"9357099008","md5":"x"}]}"#,
+            r#"{"result":[{"name":"WinSlim11_Rev89.iso","size":"1024","md5":"102a30f5c325f18ebd93196a5798301b"}]}"#,
+        ] {
+            assert!(
+                archive_iso_from_files(&link, files(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        // Solo ISOs de WinSlim, como en el RSS de SourceForge.
+        let other = url::Url::parse("https://archive.org/download/Otro/Otro.iso").unwrap();
+        let other_files = r#"{"result":[{"name":"Otro.iso","size":"9357099008","md5":"102a30f5c325f18ebd93196a5798301b"}]}"#;
+        assert!(archive_iso_from_files(&other, files(other_files)).is_err());
+    }
+
+    #[test]
+    fn same_iso_requires_name_size_and_md5() {
+        let iso = Iso {
+            name: "WinSlim.iso".into(),
+            url: "https://sourceforge.net/projects/winslim11-isos/files/WinSlim.iso/download"
+                .into(),
+            size: 9,
+            md5: Some("A".repeat(32)),
+            published: 1,
+            archive_url: None,
+        };
+        let archived = Iso {
+            url: String::new(),
+            md5: Some("a".repeat(32)),
+            published: 2,
+            archive_url: Some("https://archive.org/download/WinSlim/WinSlim.iso".into()),
+            ..iso.clone()
+        };
+        assert!(same_iso(&iso, &archived));
+        assert!(!same_iso(
+            &iso,
+            &Iso {
+                size: 10,
+                ..archived.clone()
+            }
+        ));
+        assert!(!same_iso(
+            &iso,
+            &Iso {
+                md5: Some("b".repeat(32)),
+                ..archived.clone()
+            }
+        ));
+        assert!(!same_iso(
+            &iso,
+            &Iso {
+                name: "WinSlim2.iso".into(),
+                ..archived
+            }
+        ));
+    }
+
+    /// Comprobación completa con los servidores reales: RSS de SourceForge, releases de
+    /// GitHub y metadatos de Internet Archive.
+    #[test]
+    #[ignore = "requires network access to SourceForge, GitHub and Internet Archive"]
+    fn direct_download_is_reported() {
+        let listed = fetch_latest();
+        println!("RSS: {:?}", listed.as_ref().map(|iso| &iso.name));
+        println!("Descarga directa: {:?}", check_direct_download(&listed));
+        println!(
+            "Descarga alternativa: {:?}",
+            fetch_available_alternative_link()
         );
     }
 
@@ -3261,6 +3709,7 @@ mod tests {
             size: 9,
             md5: Some(format!("{:x}", md5::compute(b"contenido"))),
             published: 0,
+            archive_url: None,
         };
         assert!(!iso_recently_verified(&path, &iso));
         remember_verified_iso(&path, &iso);
@@ -3285,6 +3734,7 @@ mod tests {
             size: 9,
             md5: Some(format!("{:x}", md5::compute(b"contenido"))),
             published: 0,
+            archive_url: None,
         };
         assert_eq!(downloaded_copy_in(&dir, &iso), None);
         // Una descarga a medias no cuenta como ISO descargada.
@@ -3329,6 +3779,7 @@ mod tests {
             size: 9,
             md5: Some(format!("{:x}", md5::compute(b"contenido"))),
             published: 0,
+            archive_url: None,
         };
         let state = Arc::new(Mutex::new(State {
             iso: Some(iso.clone()),
@@ -3415,6 +3866,7 @@ mod tests {
                 size: 9_370_009_600,
                 md5: None,
                 published: 0,
+                archive_url: None,
             };
             check_download_available(&iso).unwrap();
             server.join().unwrap();
@@ -3439,6 +3891,7 @@ mod tests {
             size: 3,
             md5: None,
             published: 0,
+            archive_url: None,
         };
         assert!(check_download_available(&iso).is_err());
         server.join().unwrap();
@@ -3466,6 +3919,7 @@ mod tests {
             size: 3,
             md5: None,
             published: 0,
+            archive_url: None,
         };
         // Solo termina si hubo un segundo intento tras el 404.
         confirm_download_available(&iso).unwrap();
@@ -3642,6 +4096,7 @@ mod tests {
             size: data.len() as u64,
             md5: Some(format!("{:x}", md5::compute(&data))),
             published: 0,
+            archive_url: None,
         };
         let download_state = AtomicU8::new(DOWNLOAD_RUNNING);
         let result = download_iso_to(&iso, slint::Weak::default(), &dir, &download_state).unwrap();
@@ -3712,6 +4167,7 @@ mod tests {
             size: 256 * 1024,
             md5: Some(format!("{:x}", md5::compute(vec![42u8; 256 * 1024]))),
             published: 0,
+            archive_url: None,
         };
         let download_state = Arc::new(AtomicU8::new(DOWNLOAD_RUNNING));
         let worker_state = download_state.clone();
@@ -4008,6 +4464,7 @@ mod tests {
             size: data.len() as u64,
             md5: Some("0".repeat(32)),
             published: 0,
+            archive_url: None,
         };
         let download_state = AtomicU8::new(DOWNLOAD_RUNNING);
         let error =

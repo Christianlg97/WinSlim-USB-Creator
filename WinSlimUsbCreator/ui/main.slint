@@ -337,9 +337,11 @@ export component MainWindow inherits Window {
 
     in-out property <string> iso-name: "Ninguna ISO seleccionada";
     in-out property <string> iso-size: "";
-    // -1: descarga no disponible; 0: comprobando; 1: ISO accesible.
+    // Descarga directa (en la aplicación): -1 no disponible; 0 comprobando; 1 SourceForge;
+    // 2 Internet Archive (respaldo cuando SourceForge no ofrece la ISO).
     in-out property <int> server-availability: 0;
-    // -1: sin descarga alternativa; 0: comprobando; 1: enlace alternativo accesible.
+    // Descarga alternativa (Google Drive, en el navegador): -1 no disponible; 0 comprobando;
+    // 1 enlace accesible.
     in-out property <int> alternative-availability: 0;
     // Descarga o verificación de la ISO en curso: el paso 01 solo ofrece cancelarla.
     private property <bool> operation-active: root.download-active || root.verifying;
@@ -352,8 +354,8 @@ export component MainWindow inherits Window {
     // 1 verde, -1 rojo, 0 gris para el primer indicador de la fila.
     private property <int> main-tone: root.local-iso-shown ? 1
         : root.downloaded-shown ? (root.iso-verified && !root.verifying ? 1 : 0)
-        : root.servers-pending ? 0 : root.server-availability;
-    // El servidor principal no ofrece la ISO, pero la descarga alternativa sí.
+        : root.servers-pending ? 0 : root.server-availability > 0 ? 1 : -1;
+    // Ni SourceForge ni Internet Archive ofrecen la ISO, pero la descarga alternativa sí.
     private property <bool> alternative-only: root.server-availability == -1 && root.alternative-availability == 1;
     // Sin ISO localizada ni descargada: se ofrece la alternativa junto a la búsqueda.
     private property <bool> alternative-mode: root.alternative-only && !root.operation-active && root.iso-stage == 0;
@@ -572,7 +574,7 @@ export component MainWindow inherits Window {
                                 : root.iso-stage == 3
                                 ? "La ISO ya está descargada y lista para el paso 02. Puedes verificar su integridad antes de continuar."
                                 : root.alternative-mode
-                                ? "La ISO no está disponible en el servidor principal. Prueba con «Descarga alternativa de la ISO» o elige una imagen de tu equipo con «Cargar ISO local»."
+                                ? "La ISO no está disponible para descarga directa (SourceForge ni Internet Archive). Prueba con «Descarga alternativa de la ISO» o elige una imagen de tu equipo con «Cargar ISO local»."
                                 : "Selecciona «Buscar última ISO de WinSlim en línea» para consultar la versión más reciente, o «Cargar ISO local» para elegir una imagen de tu equipo.";
                             base-color: #b9c0cc;
                             font-size: 14px;
@@ -628,8 +630,9 @@ export component MainWindow inherits Window {
                                     : root.downloaded-shown && root.iso-verified ? "ISO descargada: integridad verificada"
                                     : root.downloaded-shown ? "ISO descargada: integridad sin verificar"
                                     : root.servers-pending ? "Conectando con los servidores de descarga…"
-                                    : root.server-availability == 1 ? "Servidor principal: disponible"
-                                    : "Servidor principal: no disponible";
+                                    : root.server-availability == 1 ? "Descarga directa (SourceForge): disponible"
+                                    : root.server-availability == 2 ? "Descarga directa (Internet Archive): disponible"
+                                    : "Descarga directa: no disponible";
                                 base-color: root.main-tone == 1 ? #9be4ae : root.main-tone == -1 ? #f0a4a4 : #afb4bd;
                                 font-size: 14px;
                                 vertical-alignment: center;
@@ -722,7 +725,7 @@ export component MainWindow inherits Window {
                             }
                             if root.alternative-only : ActionButton {
                                 label: "Descarga alternativa de la ISO";
-                                help-text: "La ISO no está disponible en el servidor principal. Abre en el navegador una opción alternativa para descargarla.";
+                                help-text: "La ISO no está disponible para descarga directa. Abre en el navegador una opción alternativa para descargarla.";
                                 min-width: 240px;
                                 horizontal-stretch: 1;
                                 enabled: !root.busy;
@@ -804,7 +807,7 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             ActionButton {
                                 label: "Descarga alternativa de la ISO";
-                                help-text: "La ISO no está disponible en el servidor principal. Abre en el navegador una opción alternativa para descargarla.";
+                                help-text: "La ISO no está disponible para descarga directa. Abre en el navegador una opción alternativa para descargarla.";
                                 min-width: 240px;
                                 horizontal-stretch: 1;
                                 primary: true;
@@ -813,7 +816,7 @@ export component MainWindow inherits Window {
                             }
                             ActionButton {
                                 label: "Volver a buscar la última ISO";
-                                help-text: "Comprueba de nuevo si la ISO está disponible en el servidor principal.";
+                                help-text: "Comprueba de nuevo si la ISO está disponible para descarga directa.";
                                 min-width: 255px;
                                 horizontal-stretch: 1;
                                 quiet: true;
@@ -833,7 +836,7 @@ export component MainWindow inherits Window {
                         }
                         if root.alternative-mode && root.width < 900px : ActionButton {
                             label: "Descarga alternativa de la ISO";
-                            help-text: "La ISO no está disponible en el servidor principal. Abre en el navegador una opción alternativa para descargarla.";
+                            help-text: "La ISO no está disponible para descarga directa. Abre en el navegador una opción alternativa para descargarla.";
                             primary: true;
                             enabled: !root.busy;
                             clicked => { root.download-alternative-iso(); }
@@ -842,7 +845,7 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             ActionButton {
                                 label: "Volver a buscar la última ISO";
-                                help-text: "Comprueba de nuevo si la ISO está disponible en el servidor principal.";
+                                help-text: "Comprueba de nuevo si la ISO está disponible para descarga directa.";
                                 min-width: 255px;
                                 horizontal-stretch: 1;
                                 quiet: true;
@@ -864,7 +867,7 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             ActionButton {
                                 label: "Descarga directa de la ISO";
-                                help-text: "Descarga automáticamente la versión más reciente de la ISO desde la aplicación. Una vez completada la descarga, la ISO se cargará y quedará lista para continuar.";
+                                help-text: "Descarga automáticamente la versión más reciente de la ISO desde la aplicación: desde SourceForge o, si no está disponible, desde Internet Archive. Una vez completada la descarga, la ISO se cargará y quedará lista para continuar.";
                                 help-detailed: true;
                                 min-width: 210px;
                                 horizontal-stretch: 1;
@@ -874,7 +877,7 @@ export component MainWindow inherits Window {
                             }
                             ActionButton {
                                 label: "Descarga alternativa de la ISO";
-                                help-text: "Abre en el navegador una opción alternativa para descargar la ISO.";
+                                help-text: "Abre en el navegador una opción alternativa (Google Drive) para descargar la ISO.";
                                 min-width: 240px;
                                 horizontal-stretch: 1;
                                 enabled: !root.busy;
@@ -904,7 +907,7 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             ActionButton {
                                 label: "Descarga directa de la ISO";
-                                help-text: "Descarga automáticamente la versión más reciente de la ISO desde la aplicación. Una vez completada la descarga, la ISO se cargará y quedará lista para continuar.";
+                                help-text: "Descarga automáticamente la versión más reciente de la ISO desde la aplicación: desde SourceForge o, si no está disponible, desde Internet Archive. Una vez completada la descarga, la ISO se cargará y quedará lista para continuar.";
                                 help-detailed: true;
                                 min-width: 210px;
                                 horizontal-stretch: 1;
@@ -914,7 +917,7 @@ export component MainWindow inherits Window {
                             }
                             ActionButton {
                                 label: "Descarga alternativa de la ISO";
-                                help-text: "Abre en el navegador una opción alternativa para descargar la ISO.";
+                                help-text: "Abre en el navegador una opción alternativa (Google Drive) para descargar la ISO.";
                                 help-align-right: true;
                                 min-width: 240px;
                                 horizontal-stretch: 1;

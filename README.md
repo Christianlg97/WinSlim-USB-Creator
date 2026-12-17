@@ -50,19 +50,23 @@ flowchart TD
     subgraph LOCAL["1. Entorno de Compilación y Subida (Este Repo)"]
         ISO["WinSlim11_*.iso\n(~9.3 GB)"]
         CMD["SourceForge_Upload_ISO.cmd"]
+        IACMD["InternetArchive_Upload_ISO.cmd\n+ .ps1 (API S3, multiparte)"]
         CYG["Bootstrap Automático\nCygwin64 + rsync + ssh\n(C:\\WSCore\\Components)"]
         
         ISO --> CMD
+        ISO --> IACMD
         CMD --> CYG
     end
 
-    subgraph CLOUD["2. Red de Distribución (SourceForge FRS CDN)"]
+    subgraph CLOUD["2. Red de Distribución (SourceForge, Internet Archive y Google Drive)"]
         FRS["SourceForge Storage Server\nfrs.sourceforge.net\n/home/frs/project/winslim11-isos/"]
         MIRRORS["Servidor de descarga\ndownloads.sourceforge.net\n→ master.dl.sourceforge.net"]
-        ALT["Descarga alternativa\nGoogle Drive (enlace en la release\nLatest_Mirror_URL de GitHub)"]
+        IA["Internet Archive\n(respaldo de SourceForge; enlace\nen la release IArchive de GitHub)"]
+        ALT["Descarga alternativa\nGoogle Drive (enlace en la release\nGdrive de GitHub)"]
         
-        CYG -- "Rsync over SSH\n(-avhP --partial-dir)" --> FRS
+        CYG -- "Rsync over SSH\n(-vhtP --partial-dir)" --> FRS
         FRS --> MIRRORS
+        IACMD -- "HTTPS, 16 conexiones\n(reanudable, MD5 final)" --> IA
     end
 
     subgraph APP["3. WinSlim USB Creator (Rust + Slint)"]
@@ -71,6 +75,7 @@ flowchart TD
         TARGET_USB["Unidad Pendrive USB\n[VTOYEFI] + [Partición Datos NTFS/exFAT]"]
         
         MIRRORS -- "Tramos HTTP en paralelo\n(verificación MD5)" --> CLIENT
+        IA -. "Tramos HTTP en paralelo\n(si SourceForge no la ofrece)" .-> CLIENT
         ALT -. "Tramos HTTP en paralelo\n(si está disponible)" .-> CLIENT
         CLIENT --> GRUB
         GRUB --> TARGET_USB
@@ -81,8 +86,8 @@ flowchart TD
     classDef cloudStyle fill:#0f172a,stroke:#fb923c,stroke-width:2px,color:#f8fafc;
     classDef appStyle fill:#111827,stroke:#4ade80,stroke-width:2px,color:#f8fafc;
 
-    class LOCAL,ISO,CMD,CYG localStyle;
-    class CLOUD,FRS,MIRRORS,ALT cloudStyle;
+    class LOCAL,ISO,CMD,IACMD,CYG localStyle;
+    class CLOUD,FRS,MIRRORS,IA,ALT cloudStyle;
     class APP,CLIENT,GRUB,TARGET_USB appStyle;
 ```
 
@@ -147,24 +152,39 @@ La subida de archivos de ~9.3 GB a través de redes WAN requiere un protocolo co
 
 ```bat
 "%CYG_BIN%\rsync.exe" ^
-    -avhP ^
+    -vhtP ^
+    --perms ^
+    --chmod=D755,F644 ^
     --partial-dir=.rsync-partial ^
     --protect-args ^
-    -e "/usr/bin/ssh" ^
+    -e "/usr/bin/ssh -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=10" ^
     "%ISO_POSIX%" ^
     "%SF_USER%@%SF_HOST%:%SF_PATH%"
 ```
 
+Antes de lanzar rsync, el script comprueba con `ssh-keyscan` (que no envía usuario ni contraseña) que `frs.sourceforge.net` responde por SSH. Si el servidor cierra la conexión, explica la causa probable (caída de SourceForge o bloqueo de IP) y permite reintentar.
+
 #### Parámetros Clave de Rsync:
 | Parámetro | Función | Importancia en WinSlim11 |
 | :--- | :--- | :--- |
-| `-a` (`--archive`) | Modo archivo recursivo, preserva marcas de tiempo y permisos. | Mantiene los metadatos idénticos al compilado original. |
+| `-t` (`--times`) | Conserva la fecha de modificación. | Mantiene la fecha del compilado original. |
+| `--perms --chmod=D755,F644` | Publica la ISO con permisos `644`. | No se usa `-a`: copiaría los permisos que Cygwin deduce de las ACL de NTFS (p. ej. `rwxr-x---`) y la ISO quedaría sin lectura pública. |
 | `-v` (`--verbose`) | Detalle informativo en pantalla. | Monitoreo en tiempo real del progreso. |
 | `-h` (`--human-readable`) | Formato de unidades legibles (MB, GB, KB/s). | Claridad visual del rendimiento de subida. |
 | `-P` | Combina `--progress` y `--partial`. | Si la conexión se interrumpe al 80%, el archivo parcial no se descarta. |
 | `--partial-dir=.rsync-partial` | **Crucial:** Guarda la transferencia interrumpida en la carpeta oculta `.rsync-partial` del servidor y la usa como base al reanudar; rsync verifica la suma de todo el archivo al terminar. | La ISO solo aparece con su nombre definitivo cuando está completa, así que nunca se publica (ni la descarga la aplicación) una ISO a medias. |
 | `--protect-args` | Previene que el shell remoto interprete espacios o caracteres especiales en el nombre. | Compatibilidad garantizada con nombres complejos de compilación. |
-| `-e "/usr/bin/ssh"` | Canaliza el flujo a través del cliente OpenSSH de Cygwin. | Cifrado seguro y autenticación estándar por claves SSH o contraseña. |
+| `-e "/usr/bin/ssh -o ..."` | Canaliza el flujo a través del cliente OpenSSH de Cygwin. | Corta en 30 s si el servidor no responde al conectar y mantiene viva la sesión durante subidas largas. |
+
+### 6. Mirror en Internet Archive (`InternetArchive_Upload_ISO.cmd`)
+Mirror gratuito para cuando SourceForge no está disponible o como fuente alternativa de descarga. Sube las `*.iso` de la carpeta del script a Internet Archive por HTTPS (API S3), sin depender de SSH ni de Cygwin:
+* **Requisitos:** cuenta gratuita en [archive.org](https://archive.org) y sus claves S3 ([archive.org/account/s3.php](https://archive.org/account/s3.php)). El script las pide por consola (la secreta, oculta) y puede guardarlas cifradas con DPAPI en `%LOCALAPPDATA%\WinSlim\InternetArchive_S3.key`, legibles solo por el mismo usuario de Windows.
+* **Destino:** un item por ISO en la colección `open_source_software`, con el nombre de la ISO sin extensión como identificador.
+* **Velocidad:** Internet Archive limita cada conexión a unos cientos de KB/s, así que [`InternetArchive_Upload_ISO.ps1`](InternetArchive_Upload_ISO.ps1) envía la ISO como subida multiparte S3: partes de 64 MiB por 16 conexiones a la vez (`IA_PARALLEL` e `IA_PART_MB` en el `.cmd`). Si Internet Archive responde `503 SlowDown`, baja solo el número de conexiones y lo recupera poco a poco. Medido desde una línea de ~10 MB/s: 34 KB/s con una conexión frente a 6-11 MB/s con 16.
+* **Reanudación:** cada parte confirmada se apunta en `%LOCALAPPDATA%\WinSlim\IA_Uploads\<identificador>.json`. Si la subida se corta, al volver a ejecutar el script continúa sin repetir las partes ya enviadas.
+* **Verificación:** al terminar, espera a que Internet Archive publique el MD5 del archivo y lo compara con el de la ISO local.
+* **Resultado:** `https://archive.org/download/<identificador>/<ISO>`. Si Internet Archive aún no la ha procesado, el enlace puede responder 404 un rato; el estado se ve en `https://archive.org/history/<identificador>`.
+* **Uso en la aplicación:** poner ese enlace como **único** enlace `https://` en la release [`IArchive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/IArchive) del repositorio `WinSlim_Mirroring` (Google Drive sigue en su propia release, [`Gdrive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/Gdrive)). WinSlim USB Creator usa Internet Archive como **respaldo de SourceForge en la descarga directa**: si el RSS de SourceForge no lista ninguna ISO o SourceForge no la sirve, ofrece la ISO de la release `IArchive`, con el tamaño y el MD5 que publica Internet Archive para ese archivo. Si es la misma ISO que lista SourceForge (mismo nombre, tamaño y MD5), también la tiene en reserva por si SourceForge deja de responder durante la descarga.
 
 ---
 
@@ -212,10 +232,10 @@ Los enlaces que publica este repositorio los consume [**WinSlim USB Creator**](W
 
 1. **Obtener la ISO (paso 01):**
    - Consulta el RSS de SourceForge y elige la ISO `WinSlim*.iso` de la raíz del proyecto con la fecha de publicación más reciente. El nombre no está fijado en el código y siempre se propone la última versión publicada.
-   - **Descarga directa:** descarga la ISO dentro de la aplicación por tramos y desde varias fuentes a la vez: SourceForge y, si está disponible, la descarga alternativa de Google Drive publicada en la release [`Latest_Mirror_URL`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/Latest_Mirror_URL). Usa hasta 16 conexiones simultáneas, se reanuda tras un corte y solo acepta la ISO si su **MD5** coincide con el que publica SourceForge.
+   - **Descarga directa:** descarga la ISO dentro de la aplicación por tramos y desde varias fuentes a la vez: SourceForge y, si está disponible, la descarga alternativa de Google Drive publicada en la release [`Gdrive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/Gdrive). Si SourceForge no lista ni sirve la ISO, usa como respaldo **Internet Archive**, con el enlace publicado en la release [`IArchive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/IArchive). Se reanuda tras un corte y solo acepta la ISO si su **MD5** coincide con el publicado (el de SourceForge o, para una ISO que solo está en Internet Archive, el que calcula Internet Archive).
    - **Descarga alternativa:** abre el enlace de Google Drive en el navegador.
    - **ISO local:** permite elegir una imagen ya descargada y continuar sin conexión.
-   - Indica si la ISO está disponible en el servidor principal, solo en la descarga alternativa o en ninguno.
+   - Indica de dónde se puede descargar la ISO: «Descarga directa (SourceForge)», «Descarga directa (Internet Archive)» si SourceForge no la ofrece, o «no disponible»; y aparte, si la descarga alternativa (Google Drive) responde.
 2. **Elegir el USB (paso 02):** detecta las unidades USB sin permisos de administrador y excluye los discos del sistema.
 3. **Preparar el USB (paso 03):**
    - Instala el paquete **oficial de Ventoy 1.1.17** incluido en la aplicación (comprobado por SHA-256 antes de usarlo), con el esquema de particiones (MBR o GPT) y el sistema de archivos (exFAT o NTFS) elegidos: partición de arranque `VTOYEFI` y partición de datos con la etiqueta **WinSlim USB**. Pide confirmar el borrado y vuelve a comprobar la identidad del disco justo antes de modificarlo.
@@ -318,11 +338,15 @@ Estas ideas del planteamiento inicial **no están implementadas**:
 * **Causa:** El cortafuegos de tu red o router bloquea conexiones salientes por el puerto SSH estándar (22).
 * **Solución:** Comprueba que el puerto 22 saliente TCP esté habilitado en Windows Defender Firewall y en tu router.
 
-### 3. Transferencia interrumpida a mitad de camino
+### 3. `kex_exchange_identification: Connection closed by remote host` (rsync código 12)
+* **Causa:** SourceForge acepta la conexión pero la cierra antes de identificarse, antes de pedir usuario o contraseña. No es un problema de credenciales ni del script: es una caída del servicio SSH de SourceForge o un bloqueo temporal de tu IP tras varios intentos de login fallidos.
+* **Solución:** comprueba si otros usuarios lo reportan en [sourceforge.net/p/forge/site-support](https://sourceforge.net/p/forge/site-support/). Si es una caída, espera a que la resuelvan (mientras tanto puedes usar `InternetArchive_Upload_ISO.cmd`). Si nadie más lo reporta, prueba desde otra red para confirmar el bloqueo y espera antes de reintentar.
+
+### 4. Transferencia interrumpida a mitad de camino
 * **Causa:** Microcortes de ISP, cierre accidental o suspensión del equipo.
 * **Solución:** Simplemente vuelve a ejecutar el script. Gracias a `-P` y `--partial-dir=.rsync-partial`, `rsync` reutiliza lo ya subido y solo envía lo que falta. Al reanudar, antes de continuar compara por bloques la parte guardada en el servidor, así que puede tardar unos minutos en reanudar el progreso.
 
-### 4. `No se encontró ninguna ISO`
+### 5. `No se encontró ninguna ISO`
 * **Causa:** El archivo `.iso` no se encuentra en la misma carpeta que el script `SourceForge_Upload_ISO.cmd`.
 * **Solución:** Asegúrate de que el archivo tenga la extensión `.iso` (no `.iso.tmp` ni nombres ocultos) y esté en la raíz del repositorio.
 
@@ -337,6 +361,8 @@ WinSlim11_ISOS/
 ├── README.md                    # Documentación maestra y especificaciones técnicas
 ├── BugTrack.txt                 # Mejoras y errores pendientes de la herramienta USB
 ├── SourceForge_Upload_ISO.cmd   # Orquestador automatizado de subidas a SourceForge FRS
+├── InternetArchive_Upload_ISO.cmd # Subida a Internet Archive como mirror gratuito
+├── InternetArchive_Upload_ISO.ps1 # Motor de subida multiparte en paralelo y reanudable
 ├── Compilar.cmd                 # Único lanzador CMD; compila el .exe de Windows
 ├── WinSlimUsbCreator/           # Código fuente de WinSlim USB Creator (Rust + Slint)
 └── WinSlim11_*.iso              # Imágenes ISO compiladas (almacenadas localmente / ignoradas en Git)

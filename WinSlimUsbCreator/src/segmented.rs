@@ -4,7 +4,10 @@
 //! cada conexión a unos cientos de KB/s. Para aprovechar la conexión del usuario
 //! la ISO se reparte en tramos que descargan a la vez varias conexiones de varias
 //! fuentes: los espejos de SourceForge que respondan y la descarga alternativa
-//! publicada en GitHub (el mismo archivo, normalmente mucho más rápida).
+//! publicada en GitHub (el mismo archivo, normalmente mucho más rápida). Internet
+//! Archive (release `IArchive`) es el respaldo de SourceForge: se usa si ningún
+//! espejo sirve la ISO y, si alguno la sirve, queda en reserva y entra solo cuando
+//! todos dejan de responder.
 //!
 //! - Cada tramo se escribe directamente en su posición del archivo `.part`.
 //! - Las conexiones rápidas piden tramos mayores y, cuando ya no queda trabajo
@@ -26,6 +29,9 @@ const ALTERNATIVE_CONNECTIONS: usize = 12;
 const SOURCEFORGE_CONNECTIONS: usize = 16;
 /// Conexiones con SourceForge cuando también hay descarga alternativa.
 const SOURCEFORGE_CONNECTIONS_WITH_ALTERNATIVE: usize = 4;
+/// Conexiones con Internet Archive. Medido el 2026-12-17 con una línea de ~50 MB/s:
+/// 1 conexión ~7 MB/s, 8 ~31 MB/s y 16 ~42 MB/s.
+const ARCHIVE_CONNECTIONS: usize = 12;
 const READ_BUFFER_BYTES: usize = 256 * 1024;
 const HASH_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -37,6 +43,18 @@ const USER_AGENT: &str = "WinSlimUsbCreator/0.1";
 /// Si una descarga con la fuente alternativa no supera el MD5, no se vuelve a
 /// usar en esta sesión: el archivo publicado allí no es el del RSS.
 static ALTERNATIVE_DISTRUSTED: AtomicBool = AtomicBool::new(false);
+/// Lo mismo para Internet Archive.
+static ARCHIVE_DISTRUSTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceKind {
+    /// Espejo de SourceForge.
+    SourceForge,
+    /// Internet Archive, respaldo de SourceForge en la descarga directa.
+    Archive,
+    /// Descarga alternativa (Google Drive u otra) publicada en GitHub.
+    Alternative,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SegmentConfig {
@@ -76,10 +94,12 @@ pub(super) struct Source {
     url: Mutex<String>,
     /// Vuelve a resolver la URL (los enlaces de SourceForge caducan).
     refresh: Option<Refresh>,
+    /// Conexiones al empezar. `0` = en reserva: solo abre conexiones (hasta
+    /// `max_connections`) cuando ya no queda ningún espejo de SourceForge.
     connections: usize,
     /// Conexiones permitidas si otra fuente deja de responder.
     max_connections: usize,
-    alternative: bool,
+    kind: SourceKind,
     failures: AtomicU32,
     disabled: AtomicBool,
     delivered: AtomicU64,
@@ -95,16 +115,16 @@ impl Source {
         url: impl Into<String>,
         connections: usize,
         max_connections: usize,
-        alternative: bool,
+        kind: SourceKind,
         refresh: Option<Refresh>,
     ) -> Self {
         Self {
             label: label.into(),
             url: Mutex::new(url.into()),
             refresh,
-            connections: connections.max(1),
+            connections,
             max_connections: max_connections.max(connections).max(1),
-            alternative,
+            kind,
             failures: AtomicU32::new(0),
             disabled: AtomicBool::new(false),
             delivered: AtomicU64::new(0),
@@ -884,6 +904,7 @@ pub(super) fn download_segmented(
         }
         let mut samples = VecDeque::from([(Instant::now(), engine.progress())]);
         let mut last_save = Instant::now();
+        let mut reserve_active = false;
         let result = loop {
             thread::sleep(Duration::from_millis(250));
             if download_state.load(Ordering::Acquire) == DOWNLOAD_CANCELLED {
@@ -917,9 +938,28 @@ pub(super) fn download_segmented(
                     human(engine.plan().done.total())
                 ));
             }
-            // Si una fuente deja de responder, las demás abren más conexiones.
+            // Si una fuente deja de responder, las demás abren más conexiones. Las
+            // fuentes en reserva (Internet Archive mientras SourceForge sirve la ISO)
+            // solo entran cuando ya no queda ningún espejo de SourceForge.
             if sources.iter().any(|source| !source.enabled()) {
-                for source in sources.iter().filter(|source| source.enabled()) {
+                let sourceforge_down = sources
+                    .iter()
+                    .all(|source| source.kind != SourceKind::SourceForge || !source.enabled());
+                if sourceforge_down
+                    && !reserve_active
+                    && sources
+                        .iter()
+                        .any(|source| source.connections == 0 && source.enabled())
+                {
+                    reserve_active = true;
+                    log_event(
+                        "INFO etapa=descarga_segmentada sourceforge_no_responde fuentes_en_reserva=activadas"
+                            .into(),
+                    );
+                }
+                for source in sources.iter().filter(|source| {
+                    source.enabled() && (source.connections > 0 || sourceforge_down)
+                }) {
                     while source.live.load(Ordering::Acquire) < source.max_connections {
                         spawn_worker(source);
                     }
@@ -1002,19 +1042,21 @@ pub(super) fn download_segmented(
         log_event(format!(
             "ERROR etapa=verificar_iso md5_esperado={expected} md5_obtenido={actual}"
         ));
-        if sources
-            .iter()
-            .any(|source| source.alternative && source.delivered.load(Ordering::Acquire) > 0)
-        {
+        // No se sabe qué fuente sirvió otro archivo: se descartan para esta sesión
+        // las que no son SourceForge y aportaron datos.
+        if delivered_by(sources, SourceKind::Alternative) {
             ALTERNATIVE_DISTRUSTED.store(true, Ordering::Release);
             log_event("WARNING etapa=descarga_segmentada alternativa_desactivada_por_md5".into());
         }
+        if delivered_by(sources, SourceKind::Archive) {
+            ARCHIVE_DISTRUSTED.store(true, Ordering::Release);
+            log_event(
+                "WARNING etapa=descarga_segmentada internet_archive_desactivado_por_md5".into(),
+            );
+        }
         let _ = fs::remove_file(part);
         let _ = fs::remove_file(state_path(part));
-        return Err(
-            "La suma MD5 no coincide con la publicada por SourceForge. Se ha descartado la descarga; vuelve a iniciarla para repetirla."
-                .into(),
-        );
+        return Err(MD5_MISMATCH_MESSAGE.into());
     }
     OpenOptions::new()
         .write(true)
@@ -1028,6 +1070,25 @@ pub(super) fn download_segmented(
         human((downloaded as f64 / seconds.max(0.001)) as u64)
     ));
     Ok(())
+}
+
+fn delivered_by(sources: &[Arc<Source>], kind: SourceKind) -> bool {
+    sources
+        .iter()
+        .any(|source| source.kind == kind && source.delivered.load(Ordering::Acquire) > 0)
+}
+
+/// Servidor de la descarga directa que aportó datos: SourceForge si lo hizo alguno
+/// de sus espejos y, si no, Internet Archive. `None` si todo vino de la descarga
+/// alternativa o de una sesión anterior.
+pub(super) fn direct_source(sources: &[Arc<Source>]) -> Option<DirectSource> {
+    if delivered_by(sources, SourceKind::SourceForge) {
+        Some(DirectSource::SourceForge)
+    } else if delivered_by(sources, SourceKind::Archive) {
+        Some(DirectSource::InternetArchive)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,6 +1213,10 @@ fn is_sourceforge_download(url: &str, iso: &Iso) -> bool {
 /// Espejos de SourceForge que sirven la ISO, sin repetir servidor: varios
 /// espejos pueden redirigir al mismo (`master`).
 fn sourceforge_endpoints(iso: &Iso) -> Vec<(Option<String>, String, String)> {
+    if iso.url.is_empty() {
+        // ISO publicada solo en Internet Archive.
+        return Vec::new();
+    }
     let mut candidates = match available_mirrors(iso) {
         Ok(mirrors) => mirrors
             .into_iter()
@@ -1238,16 +1303,60 @@ fn alternative_endpoint(iso: &Iso) -> Option<String> {
     }
 }
 
+/// Internet Archive: el enlace comprobado al localizar la ISO o, si no se comprobó
+/// (SourceForge estaba disponible), el de la release `IArchive` cuando apunta a esta
+/// misma ISO. Devuelve el enlace publicado y la URL final del servidor de datos.
+fn archive_endpoint(iso: &Iso) -> Option<(String, String)> {
+    if ARCHIVE_DISTRUSTED.load(Ordering::Acquire) {
+        log_event("INFO etapa=fuentes_descarga internet_archive=descartado_por_md5".into());
+        return None;
+    }
+    let link = match &iso.archive_url {
+        Some(link) => Ok(link.clone()),
+        None => fetch_release_link(ARCHIVE_RELEASE_TAG).and_then(|link| {
+            let (_, name) = archive_item_and_file(&link)?;
+            if name == iso.name {
+                Ok(link.to_string())
+            } else {
+                Err(format!(
+                    "la release {ARCHIVE_RELEASE_TAG} publica otra ISO ({name})"
+                ))
+            }
+        }),
+    };
+    let link = match link {
+        Ok(link) => link,
+        Err(error) => {
+            log_event(format!(
+                "INFO etapa=fuentes_descarga internet_archive_no_disponible={error}"
+            ));
+            return None;
+        }
+    };
+    match probe_range_source(&link, iso) {
+        Ok(url) => Some((link, url)),
+        Err(error) => {
+            log_event(format!(
+                "INFO etapa=fuentes_descarga internet_archive_no_valido={error}"
+            ));
+            None
+        }
+    }
+}
+
 /// Reúne en paralelo las fuentes que sirven rangos de esta ISO.
 pub(super) fn discover_sources(iso: &Iso) -> Vec<Arc<Source>> {
-    let (sourceforge, alternative) = thread::scope(|scope| {
+    let (sourceforge, archive, alternative) = thread::scope(|scope| {
         let sourceforge = scope.spawn(|| sourceforge_endpoints(iso));
+        let archive = scope.spawn(|| archive_endpoint(iso));
         let alternative = scope.spawn(|| alternative_endpoint(iso));
         (
             sourceforge.join().unwrap_or_default(),
+            archive.join().ok().flatten(),
             alternative.join().ok().flatten(),
         )
     });
+    let sourceforge_found = !sourceforge.is_empty();
     let solo = (SOURCEFORGE_CONNECTIONS / sourceforge.len().max(1)).max(4);
     let shared = if alternative.is_some() {
         SOURCEFORGE_CONNECTIONS_WITH_ALTERNATIVE.min(solo)
@@ -1268,7 +1377,26 @@ pub(super) fn discover_sources(iso: &Iso) -> Vec<Arc<Source>> {
             url,
             shared,
             solo,
-            false,
+            SourceKind::SourceForge,
+            Some(refresh),
+        )));
+    }
+    if let Some((link, url)) = archive {
+        // Respaldo de SourceForge: si algún espejo sirve la ISO queda en reserva.
+        let connections = if sourceforge_found {
+            0
+        } else {
+            ARCHIVE_CONNECTIONS
+        };
+        // El enlace publicado redirige a un servidor de datos que puede cambiar.
+        let iso_for_refresh = iso.clone();
+        let refresh: Refresh = Box::new(move || probe_range_source(&link, &iso_for_refresh));
+        sources.push(Arc::new(Source::new(
+            format!("internetarchive:{}", host_of(&url)),
+            url,
+            connections,
+            ARCHIVE_CONNECTIONS,
+            SourceKind::Archive,
             Some(refresh),
         )));
     }
@@ -1278,7 +1406,7 @@ pub(super) fn discover_sources(iso: &Iso) -> Vec<Arc<Source>> {
             url,
             ALTERNATIVE_CONNECTIONS,
             ALTERNATIVE_CONNECTIONS,
-            true,
+            SourceKind::Alternative,
             None,
         )));
     }
@@ -1432,6 +1560,7 @@ mod tests {
             size: data.len() as u64,
             md5: Some(format!("{:x}", md5::compute(data))),
             published: 0,
+            archive_url: None,
         }
     }
 
@@ -1462,12 +1591,29 @@ mod tests {
     }
 
     fn source(server: &MockServer, connections: usize, alternative: bool) -> Arc<Source> {
+        let kind = if alternative {
+            SourceKind::Alternative
+        } else {
+            SourceKind::SourceForge
+        };
         Arc::new(Source::new(
             server.url.clone(),
             server.url.clone(),
             connections,
             connections,
-            alternative,
+            kind,
+            None,
+        ))
+    }
+
+    /// Internet Archive en reserva (sin conexiones al empezar).
+    fn reserve_archive(server: &MockServer, max_connections: usize) -> Arc<Source> {
+        Arc::new(Source::new(
+            server.url.clone(),
+            server.url.clone(),
+            0,
+            max_connections,
+            SourceKind::Archive,
             None,
         ))
     }
@@ -1680,6 +1826,63 @@ mod tests {
     }
 
     #[test]
+    fn archive_in_reserve_waits_while_sourceforge_serves_the_iso() {
+        let data = test_data(2 * 1024 * 1024);
+        let sourceforge = mock_server(data.clone(), Behaviour::default());
+        let archive = mock_server(data.clone(), Behaviour::default());
+        let dir = temp_dir("segmented-reserve-idle");
+        let part = dir.join("test.iso.part");
+        let iso = test_iso(&data);
+        let sources = [source(&sourceforge, 2, false), reserve_archive(&archive, 3)];
+        let state = AtomicU8::new(DOWNLOAD_RUNNING);
+        download_segmented(
+            &iso,
+            &sources,
+            &part,
+            &slint::Weak::default(),
+            &state,
+            test_config(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&part).unwrap(), *data);
+        assert!(archive.served.lock().unwrap().is_empty());
+        assert_eq!(direct_source(&sources), Some(DirectSource::SourceForge));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_in_reserve_takes_over_when_sourceforge_fails() {
+        let data = test_data(2 * 1024 * 1024);
+        // El único espejo de SourceForge no sirve rangos y se descarta.
+        let sourceforge = mock_server(
+            data.clone(),
+            Behaviour {
+                ignore_range: true,
+                ..Behaviour::default()
+            },
+        );
+        let archive = mock_server(data.clone(), Behaviour::default());
+        let dir = temp_dir("segmented-reserve-takeover");
+        let part = dir.join("test.iso.part");
+        let iso = test_iso(&data);
+        let sources = [source(&sourceforge, 2, false), reserve_archive(&archive, 3)];
+        let state = AtomicU8::new(DOWNLOAD_RUNNING);
+        download_segmented(
+            &iso,
+            &sources,
+            &part,
+            &slint::Weak::default(),
+            &state,
+            test_config(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&part).unwrap(), *data);
+        assert!(!sources[0].enabled());
+        assert_eq!(direct_source(&sources), Some(DirectSource::InternetArchive));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn saved_ranges_are_not_downloaded_again() {
         let data = test_data(2 * 1024 * 1024);
         let server = mock_server(data.clone(), Behaviour::default());
@@ -1824,13 +2027,14 @@ mod tests {
             size,
             md5: Some(md5),
             published: 0,
+            archive_url: None,
         };
         let sources = [Arc::new(Source::new(
             "prueba",
             url,
             connections,
             connections,
-            false,
+            SourceKind::SourceForge,
             None,
         ))];
         let dir = temp_dir("real-url");
@@ -1876,7 +2080,14 @@ mod tests {
             },
         );
         let iso = test_iso(&data);
-        let fast = Arc::new(Source::new("rapida", url, 12, 12, true, None));
+        let fast = Arc::new(Source::new(
+            "rapida",
+            url,
+            12,
+            12,
+            SourceKind::Alternative,
+            None,
+        ));
         let sources = [source(&slow, 4, false), fast];
         let dir = temp_dir("real-hybrid");
         let part = dir.join("test.iso.part");
@@ -1925,16 +2136,37 @@ mod tests {
 
     /// Mide la velocidad real con los servidores publicados. Duración en
     /// segundos con `WINSLIM_SPEED_SECONDS` (60 por defecto); 0 = hasta terminar.
+    /// `WINSLIM_SPEED_ONLY` deja solo las fuentes cuya etiqueta empieza así
+    /// (`sourceforge`, `internetarchive` o `alternativa`), con todas sus conexiones.
     #[test]
     #[ignore = "downloads the real ISO from the public servers"]
     fn real_download_throughput() {
-        let iso = fetch_latest().unwrap();
+        // La misma ISO que ofrece la aplicación: SourceForge o, si no, Internet Archive.
+        let found = check_direct_download(&fetch_latest()).unwrap();
+        println!("ISO {} desde {:?}", found.iso.name, found.source);
+        let iso = found.iso;
         let seconds = std::env::var("WINSLIM_SPEED_SECONDS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(60);
         let began = Instant::now();
-        let sources = discover_sources(&iso);
+        let mut sources = discover_sources(&iso);
+        if let Ok(only) = std::env::var("WINSLIM_SPEED_ONLY") {
+            sources = sources
+                .iter()
+                .filter(|source| source.label.starts_with(&only))
+                .map(|source| {
+                    Arc::new(Source::new(
+                        source.label.clone(),
+                        source.current_url(),
+                        source.max_connections,
+                        source.max_connections,
+                        source.kind,
+                        None,
+                    ))
+                })
+                .collect();
+        }
         println!(
             "fuentes en {:.1} s: {:?}",
             began.elapsed().as_secs_f64(),

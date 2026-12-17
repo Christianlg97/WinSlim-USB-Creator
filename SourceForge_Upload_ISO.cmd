@@ -425,8 +425,67 @@ echo ============================================================
 echo.
 
 rem ============================================================
+rem COMPROBAR QUE SOURCEFORGE ACEPTA CONEXIONES SSH
+rem
+rem ssh-keyscan solo pide la clave publica del servidor: no envia
+rem usuario ni password, asi que no cuenta como intento de login.
+rem
+rem Si el servidor cierra la conexion antes de identificarse,
+rem rsync falla con "connection unexpectedly closed (0 bytes
+rem received so far)" y codigo 12, sin explicar el motivo real.
+rem ============================================================
+
+if not exist "%CYG_BIN%\ssh-keyscan.exe" goto UPLOAD_ALL
+
+:CHECK_SSH
+
+echo [INFO] Comprobando conexion SSH con %SF_HOST%...
+echo.
+
+"%CYG_BIN%\ssh-keyscan.exe" -T 20 -t ed25519 %SF_HOST% 2>nul | findstr /B /C:"%SF_HOST% " >nul
+
+if not errorlevel 1 goto SSH_OK
+
+echo ============================================================
+echo [ERROR] SourceForge cierra la conexion SSH
+echo ============================================================
+echo.
+echo El servidor %SF_HOST% acepta la conexion pero la cierra
+echo antes de identificarse. Esto ocurre antes de enviar el
+echo usuario o el password: no es un problema de credenciales
+echo ni de este script.
+echo.
+echo Causas probables:
+echo.
+echo   - Caida del servicio SSH de SourceForge. Comprueba si otros
+echo     usuarios lo estan reportando en:
+echo       https://sourceforge.net/p/forge/site-support/
+echo   - SourceForge ha bloqueado temporalmente tu IP tras varios
+echo     intentos de login fallidos. Si nadie mas lo reporta,
+echo     prueba desde otra red para confirmarlo.
+echo.
+echo En ambos casos, espera antes de reintentar.
+echo.
+echo ============================================================
+echo.
+
+choice /C RS /N /M "Pulsa R para reintentar o S para salir: "
+
+if errorlevel 2 goto END
+
+echo.
+goto CHECK_SSH
+
+:SSH_OK
+
+echo [OK] SourceForge responde por SSH.
+echo.
+
+rem ============================================================
 rem SUBIR TODAS LAS ISOS
 rem ============================================================
+
+:UPLOAD_ALL
 
 for %%F in ("%~dp0*.iso") do (
     if exist "%%~fF" (
@@ -582,17 +641,27 @@ echo.
 rem ============================================================
 rem RSYNC
 rem
-rem -a
-rem   Archive
-rem
 rem -v
 rem   Verbose
 rem
 rem -h
 rem   Formato de tamanos legible
 rem
+rem -t
+rem   Conserva la fecha de modificacion
+rem
 rem -P
 rem   --partial + --progress
+rem
+rem --perms --chmod=D755,F644
+rem   Publica la ISO con permisos 644 (lectura para todos).
+rem   No se usa -a: copiaria los permisos que Cygwin deduce de
+rem   las ACL de NTFS (p.ej. rwxr-x---) y la ISO quedaria sin
+rem   permiso de lectura publica en SourceForge.
+rem
+rem -e ssh -o ServerAlive...
+rem   Mantiene viva la sesion SSH durante subidas largas y
+rem   corta en 30 s si el servidor no responde al conectar.
 rem
 rem --partial-dir=.rsync-partial
 rem   Guarda una transferencia interrumpida en la carpeta oculta
@@ -606,10 +675,12 @@ rem   Mejora el tratamiento de nombres con espacios/caracteres
 rem ============================================================
 
 "%CYG_BIN%\rsync.exe" ^
-    -avhP ^
+    -vhtP ^
+    --perms ^
+    --chmod=D755,F644 ^
     --partial-dir=.rsync-partial ^
     --protect-args ^
-    -e "/usr/bin/ssh" ^
+    -e "/usr/bin/ssh -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=10" ^
     "%ISO_POSIX%" ^
     "%SF_USER%@%SF_HOST%:%SF_PATH%"
 
