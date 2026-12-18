@@ -233,9 +233,9 @@ Los enlaces que publica este repositorio los consume [**WinSlim USB Creator**](W
 1. **Obtener la ISO (paso 01):**
    - Consulta el RSS de SourceForge y elige la ISO `WinSlim*.iso` de la raíz del proyecto con la fecha de publicación más reciente. El nombre no está fijado en el código y siempre se propone la última versión publicada.
    - **Descarga directa:** descarga la ISO dentro de la aplicación por tramos y desde varias fuentes a la vez: SourceForge y, si está disponible, la descarga alternativa de Google Drive publicada en la release [`Gdrive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/Gdrive). Si SourceForge no lista ni sirve la ISO, usa como respaldo **Internet Archive**, con el enlace publicado en la release [`IArchive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/IArchive). Se reanuda tras un corte y solo acepta la ISO si su **MD5** coincide con el publicado (el de SourceForge o, para una ISO que solo está en Internet Archive, el que calcula Internet Archive).
-   - **Descarga alternativa:** abre el enlace de Google Drive en el navegador.
+   - **Descarga alternativa externa:** abre el enlace de Google Drive en el navegador.
    - **ISO local:** permite elegir una imagen ya descargada y continuar sin conexión.
-   - Indica de dónde se puede descargar la ISO: «Descarga directa (SourceForge)», «Descarga directa (Internet Archive)» si SourceForge no la ofrece, o «no disponible»; y aparte, si la descarga alternativa (Google Drive) responde.
+   - Indica por separado si cada servidor ofrece la ISO: «Mirror 1» (SourceForge) y «Mirror 2» (Internet Archive), los dos de la descarga directa, y «Descarga alternativa externa» (Google Drive); cada uno, disponible o no disponible.
 2. **Elegir el USB (paso 02):** detecta las unidades USB sin permisos de administrador y excluye los discos del sistema.
 3. **Preparar el USB (paso 03):**
    - Instala el paquete **oficial de Ventoy 1.1.17** incluido en la aplicación (comprobado por SHA-256 antes de usarlo), con el esquema de particiones (MBR o GPT) y el sistema de archivos (exFAT o NTFS) elegidos: partición de arranque `VTOYEFI` y partición de datos con la etiqueta **WinSlim USB**. Pide confirmar el borrado y vuelve a comprobar la identidad del disco justo antes de modificarlo.

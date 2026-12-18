@@ -2142,7 +2142,7 @@ mod tests {
     #[ignore = "downloads the real ISO from the public servers"]
     fn real_download_throughput() {
         // La misma ISO que ofrece la aplicación: SourceForge o, si no, Internet Archive.
-        let found = check_direct_download(&fetch_latest()).unwrap();
+        let found = check_direct_download(&fetch_latest()).found.unwrap();
         println!("ISO {} desde {:?}", found.iso.name, found.source);
         let iso = found.iso;
         let seconds = std::env::var("WINSLIM_SPEED_SECONDS")
