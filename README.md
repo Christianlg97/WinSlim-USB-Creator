@@ -156,7 +156,6 @@ La subida de archivos de ~9.3 GB a través de redes WAN requiere un protocolo co
     --perms ^
     --chmod=D755,F644 ^
     --partial-dir=.rsync-partial ^
-    --protect-args ^
     -e "/usr/bin/ssh -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=10" ^
     "%ISO_POSIX%" ^
     "%SF_USER%@%SF_HOST%:%SF_PATH%"
@@ -173,8 +172,9 @@ Antes de lanzar rsync, el script comprueba con `ssh-keyscan` (que no envía usua
 | `-h` (`--human-readable`) | Formato de unidades legibles (MB, GB, KB/s). | Claridad visual del rendimiento de subida. |
 | `-P` | Combina `--progress` y `--partial`. | Si la conexión se interrumpe al 80%, el archivo parcial no se descarta. |
 | `--partial-dir=.rsync-partial` | **Crucial:** Guarda la transferencia interrumpida en la carpeta oculta `.rsync-partial` del servidor y la usa como base al reanudar; rsync verifica la suma de todo el archivo al terminar. | La ISO solo aparece con su nombre definitivo cuando está completa, así que nunca se publica (ni la descarga la aplicación) una ISO a medias. |
-| `--protect-args` | Previene que el shell remoto interprete espacios o caracteres especiales en el nombre. | Compatibilidad garantizada con nombres complejos de compilación. |
 | `-e "/usr/bin/ssh -o ..."` | Canaliza el flujo a través del cliente OpenSSH de Cygwin. | Corta en 30 s si el servidor no responde al conectar y mantiene viva la sesión durante subidas largas. |
+
+No se usa `--protect-args` (`-s`): el shell restringido de SourceForge (`rsyncsh`) solo acepta opciones que puede revisar, y con `-s` rsync envía la ruta de destino y `--partial-dir` dentro del protocolo. SourceForge lo rechaza (ver [Resolución de Problemas](#-resolución-de-problemas)). Tampoco hace falta: los nombres de las ISO no llevan espacios y rsync 3.2.4+ ya escapa los argumentos que envía al servidor.
 
 ### 6. Mirror en Internet Archive (`InternetArchive_Upload_ISO.cmd`)
 Mirror gratuito para cuando SourceForge no está disponible o como fuente alternativa de descarga. Sube las `*.iso` de la carpeta del script a Internet Archive por HTTPS (API S3), sin depender de SSH ni de Cygwin:
@@ -346,7 +346,11 @@ Estas ideas del planteamiento inicial **no están implementadas**:
 * **Causa:** Microcortes de ISP, cierre accidental o suspensión del equipo.
 * **Solución:** Simplemente vuelve a ejecutar el script. Gracias a `-P` y `--partial-dir=.rsync-partial`, `rsync` reutiliza lo ya subido y solo envía lo que falta. Al reanudar, antes de continuar compara por bloques la parte guardada en el servidor, así que puede tardar unos minutos en reanudar el progreso.
 
-### 5. `No se encontró ninguna ISO`
+### 5. `rsyncsh: rsync option not allowed` y `protocol version mismatch -- is your shell clean?` (rsync código 2)
+* **Causa:** el shell restringido de SourceForge (`rsyncsh`) rechazó una opción de rsync. Con `--protect-args` (`-s`) rechaza `-svtpe.LsfxCIvu` (2026-12-23), porque esa opción oculta la ruta y `--partial-dir` dentro del protocolo. El aviso `Could not chdir to home directory` que aparece antes es normal en `frs.sourceforge.net` y no influye.
+* **Solución:** el script ya no usa `--protect-args`. Si el mensaje nombra otra opción (por ejemplo `--partial-dir`), quítala de la llamada a `rsync.exe` y compara con el comando que documenta SourceForge: `rsync -avP -e ssh ARCHIVO usuario@frs.sourceforge.net:/home/frs/project/winslim11-isos/`. Para ver qué opciones envía rsync al servidor sin conectarse, añade `-vv` y `-e /usr/bin/false`; la línea `opening connection using:` muestra el comando remoto.
+
+### 6. `No se encontró ninguna ISO`
 * **Causa:** El archivo `.iso` no se encuentra en la misma carpeta que el script `SourceForge_Upload_ISO.cmd`.
 * **Solución:** Asegúrate de que el archivo tenga la extensión `.iso` (no `.iso.tmp` ni nombres ocultos) y esté en la raíz del repositorio.
 

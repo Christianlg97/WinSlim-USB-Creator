@@ -670,8 +670,14 @@ rem   La ISO solo aparece con su nombre definitivo cuando esta
 rem   completa: --append-verify escribia directamente sobre el
 rem   nombre final y dejaba publicada una ISO a medias.
 rem
-rem --protect-args
-rem   Mejora el tratamiento de nombres con espacios/caracteres
+rem Sin --protect-args (-s): el shell restringido de SourceForge
+rem (rsyncsh) solo acepta opciones que pueda revisar, y con -s
+rem rsync envia la ruta y --partial-dir dentro del protocolo, no
+rem en la linea de comandos. Desde 2026-12 SourceForge lo rechaza:
+rem   rsyncsh: rsync option not allowed: -svtpe.LsfxCIvu
+rem   protocol version mismatch -- is your shell clean?
+rem No hace falta: los nombres de ISO no llevan espacios y rsync
+rem 3.2.4+ ya escapa los argumentos que envia al servidor.
 rem ============================================================
 
 "%CYG_BIN%\rsync.exe" ^
@@ -679,7 +685,6 @@ rem ============================================================
     --perms ^
     --chmod=D755,F644 ^
     --partial-dir=.rsync-partial ^
-    --protect-args ^
     -e "/usr/bin/ssh -o ConnectTimeout=30 -o ServerAliveInterval=30 -o ServerAliveCountMax=10" ^
     "%ISO_POSIX%" ^
     "%SF_USER%@%SF_HOST%:%SF_PATH%"
