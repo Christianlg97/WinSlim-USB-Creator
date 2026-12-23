@@ -193,7 +193,7 @@ Mirror gratuito para cuando SourceForge no está disponible o como fuente altern
 
 Las compilaciones de WinSlim11 siguen una nomenclatura estructurada y determinista. Tomando como referencia la versión DEV actual:
 
-$$\Large \texttt{WinSlim11\_ESx64\_R1.5\_P-2.2.2\_240926\_Rev62\_DEV.iso}$$
+<p align="center"><strong><code>WinSlim11_ESx64_R1.5_P-2.2.2_240926_Rev62_DEV.iso</code></strong></p>
 
 ```
 WinSlim11 _ ESx64 _ R1.5 _ P-2.2.2 _ 240926 _ Rev62 _ DEV .iso
@@ -253,7 +253,7 @@ sequenceDiagram
     participant App as WinSlim USB Creator
     participant IA as Internet Archive
     participant SF as SourceForge
-    participant ALT as Descarga alternativa (Google Drive)
+    participant GD as Descarga alternativa (Google Drive)
     participant Disk as Unidad USB
 
     App->>IA: ISO de la release IArchive (tamaño y MD5 del item)
@@ -267,7 +267,7 @@ sequenceDiagram
     par Tramos en paralelo
         App->>IA: Peticiones Range
     and
-        App->>ALT: Peticiones Range (si está disponible)
+        App->>GD: Peticiones Range (si está disponible)
     end
     Note over App,SF: SourceForge entra solo si Internet Archive no sirve la ISO o deja de responder
     App->>App: Verifica tamaño y MD5
