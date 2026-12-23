@@ -18,12 +18,12 @@ for tool in cargo rustc gcc pkg-config curl sha256sum install mktemp; do
         exit 1
     fi
 done
-if [[ ! -f vendor/ventoy-1.1.17-linux.tar.gz ]]; then
-    echo 'Falta el paquete oficial de Ventoy para Linux.' >&2
+if [[ ! -f vendor/ventoy-1.1.19-winslim-linux.tar.gz ]]; then
+    echo 'Falta el paquete de Ventoy de WinSlim para Linux (ventoy-winslim/build.sh).' >&2
     exit 1
 fi
-expected='7fb4ed08cef6a6b4d39dd19260d8c80291a78dfdf9af7d461571e23cbbc43805'
-actual="$(sha256sum vendor/ventoy-1.1.17-linux.tar.gz | cut -d' ' -f1)"
+expected='bbc7eb82e73d7ce8e39a8fc579c851f8c790065fc406f9d0b1724b29b8d4c5b6'
+actual="$(sha256sum vendor/ventoy-1.1.19-winslim-linux.tar.gz | cut -d' ' -f1)"
 if [[ "$actual" != "$expected" ]]; then
     echo 'El SHA-256 del paquete Linux de Ventoy no coincide.' >&2
     exit 1

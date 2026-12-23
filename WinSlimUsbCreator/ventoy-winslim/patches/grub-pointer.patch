@@ -1,8 +1,16 @@
 diff --git a/grub-core/gfxmenu/gfxmenu.c b/grub-core/gfxmenu/gfxmenu.c
-index 1b2d5c0..e961e2d 100644
+index 1b2d5c0..c2c9df6 100644
 --- a/grub-core/gfxmenu/gfxmenu.c
 +++ b/grub-core/gfxmenu/gfxmenu.c
-@@ -138,6 +138,7 @@ grub_gfxmenu_try (int entry, grub_menu_t menu, int nested)
+@@ -113,6 +113,7 @@ grub_gfxmenu_try (int entry, grub_menu_t menu, int nested)
+     }
+ 
+   view = cached_view;
++  grub_gfxmenu_view_update_hotkeys (view);
+ 
+   view->double_repaint = (mode_info.mode_type
+ 			  & GRUB_VIDEO_MODE_TYPE_DOUBLE_BUFFERED)
+@@ -138,6 +139,7 @@ grub_gfxmenu_try (int entry, grub_menu_t menu, int nested)
    instance->fini = grub_gfxmenu_viewer_fini;
    instance->print_timeout = grub_gfxmenu_print_timeout;
    instance->clear_timeout = grub_gfxmenu_clear_timeout;
@@ -10,6 +18,148 @@ index 1b2d5c0..e961e2d 100644
    if (view->menu_title_offset)
      instance->scroll_chosen_entry = grub_gfxmenu_scroll_chosen_entry;
  
+diff --git a/grub-core/gfxmenu/gui_image.c b/grub-core/gfxmenu/gui_image.c
+index 29784ed..76a04e8 100644
+--- a/grub-core/gfxmenu/gui_image.c
++++ b/grub-core/gfxmenu/gui_image.c
+@@ -34,6 +34,12 @@ struct grub_gui_image
+   char *theme_dir;
+   struct grub_video_bitmap *raw_bitmap;
+   struct grub_video_bitmap *bitmap;
++  /* WinSlim: picture shown while the pointer is over a theme button
++     ("hover_file"), and the "hovered" and "visible" properties.  */
++  struct grub_video_bitmap *hover_raw_bitmap;
++  struct grub_video_bitmap *hover_bitmap;
++  int hovered;
++  int hidden;
+ };
+ 
+ typedef struct grub_gui_image *grub_gui_image_t;
+@@ -48,6 +54,10 @@ image_destroy (void *vself)
+     grub_video_bitmap_destroy (self->bitmap);
+   if (self->raw_bitmap)
+     grub_video_bitmap_destroy (self->raw_bitmap);
++  if (self->hover_bitmap && (self->hover_bitmap != self->hover_raw_bitmap))
++    grub_video_bitmap_destroy (self->hover_bitmap);
++  if (self->hover_raw_bitmap)
++    grub_video_bitmap_destroy (self->hover_raw_bitmap);
+ 
+   grub_free (self);
+ }
+@@ -70,17 +80,20 @@ image_paint (void *vself, const grub_video_rect_t *region)
+ {
+   grub_gui_image_t self = vself;
+   grub_video_rect_t vpsave;
++  struct grub_video_bitmap *bitmap = self->bitmap;
+ 
+-  if (! self->bitmap)
++  if (self->hovered && self->hover_bitmap)
++    bitmap = self->hover_bitmap;
++  if (! bitmap || self->hidden)
+     return;
+   if (!grub_video_have_common_points (region, &self->bounds))
+     return;
+ 
+   grub_gui_set_viewport (&self->bounds, &vpsave);
+-  grub_video_blit_bitmap (self->bitmap, GRUB_VIDEO_BLIT_BLEND,
++  grub_video_blit_bitmap (bitmap, GRUB_VIDEO_BLIT_BLEND,
+                           0, 0, 0, 0,
+-                          grub_video_bitmap_get_width (self->bitmap),
+-                          grub_video_bitmap_get_height (self->bitmap));
++                          grub_video_bitmap_get_width (bitmap),
++                          grub_video_bitmap_get_height (bitmap));
+   grub_gui_restore_viewport (&vpsave);
+ }
+ 
+@@ -154,12 +167,47 @@ rescale_image (grub_gui_image_t self)
+   return grub_errno;
+ }
+ 
++/* The hover picture follows the same size as the normal one.  */
++static void
++rescale_hover_image (grub_gui_image_t self)
++{
++  signed width = self->bounds.width;
++  signed height = self->bounds.height;
++
++  if (self->hover_bitmap && (self->hover_bitmap != self->hover_raw_bitmap))
++    grub_video_bitmap_destroy (self->hover_bitmap);
++  self->hover_bitmap = 0;
++  if (! self->hover_raw_bitmap)
++    return;
++  if ((signed) grub_video_bitmap_get_width (self->hover_raw_bitmap) == width
++      && (signed) grub_video_bitmap_get_height (self->hover_raw_bitmap) == height)
++    {
++      self->hover_bitmap = self->hover_raw_bitmap;
++      return;
++    }
++  if (width <= 0 || height <= 0)
++    return;
++  if (grub_video_bitmap_create_scaled (&self->hover_bitmap, width, height,
++                                       self->hover_raw_bitmap,
++                                       GRUB_VIDEO_BITMAP_SCALE_METHOD_BEST)
++      != GRUB_ERR_NONE)
++    {
++      self->hover_bitmap = 0;
++      grub_errno = GRUB_ERR_NONE;
++    }
++}
++
+ static void
+ image_set_bounds (void *vself, const grub_video_rect_t *bounds)
+ {
+   grub_gui_image_t self = vself;
++  int resized = (self->bounds.width != bounds->width
++                 || self->bounds.height != bounds->height);
++
+   self->bounds = *bounds;
+   rescale_image (self);
++  if (resized || (self->hover_raw_bitmap && ! self->hover_bitmap))
++    rescale_hover_image (self);
+ }
+ 
+ static void
+@@ -229,6 +277,40 @@ image_set_property (void *vself, const char *name, const char *value)
+ 
+       return err;
+     }
++  else if (grub_strcmp (name, "hover_file") == 0)
++    {
++      struct grub_video_bitmap *bitmap;
++      char *absvalue;
++
++      if (! self->theme_dir)
++	return grub_error (GRUB_ERR_BUG, "unspecified theme_dir");
++      absvalue = grub_resolve_relative_path (self->theme_dir, value);
++      if (! absvalue)
++	return grub_errno;
++      /* A missing hover picture only loses the effect.  */
++      if (grub_video_bitmap_load (&bitmap, absvalue) != GRUB_ERR_NONE)
++        {
++          grub_free (absvalue);
++          grub_errno = GRUB_ERR_NONE;
++          return GRUB_ERR_NONE;
++        }
++      grub_free (absvalue);
++      if (self->hover_bitmap && (self->hover_bitmap != self->hover_raw_bitmap))
++        grub_video_bitmap_destroy (self->hover_bitmap);
++      if (self->hover_raw_bitmap)
++        grub_video_bitmap_destroy (self->hover_raw_bitmap);
++      self->hover_bitmap = 0;
++      self->hover_raw_bitmap = bitmap;
++      rescale_hover_image (self);
++    }
++  else if (grub_strcmp (name, "hovered") == 0)
++    {
++      self->hovered = value && grub_strcmp (value, "true") == 0;
++    }
++  else if (grub_strcmp (name, "visible") == 0)
++    {
++      self->hidden = value && grub_strcmp (value, "false") == 0;
++    }
+   else if (grub_strcmp (name, "id") == 0)
+     {
+       grub_free (self->id);
 diff --git a/grub-core/gfxmenu/gui_list.c b/grub-core/gfxmenu/gui_list.c
 index 6b25750..9c18b1c 100644
 --- a/grub-core/gfxmenu/gui_list.c
@@ -106,18 +256,27 @@ index 6b25750..9c18b1c 100644
  
  grub_gui_component_t
 diff --git a/grub-core/gfxmenu/view.c b/grub-core/gfxmenu/view.c
-index b69f099..14ad79a 100644
+index b69f099..5f47698 100644
 --- a/grub-core/gfxmenu/view.c
 +++ b/grub-core/gfxmenu/view.c
-@@ -38,6 +38,7 @@
+@@ -38,9 +38,16 @@
  #include <grub/icon_manager.h>
  #include <grub/i18n.h>
  #include <grub/charset.h>
 +#include <grub/env.h>
++#include <grub/pointer.h>
++
++/* Ventoy (normal module): its hotkeys only work in the main menu.  */
++extern int g_ventoy_secondary_menu_on;
++extern int g_ventoy_fn_mutex;
  
  static void
  init_terminal (grub_gfxmenu_view_t view);
-@@ -104,6 +105,14 @@ grub_gfxmenu_view_new (const char *theme_path,
++
+ static void
+ init_background (grub_gfxmenu_view_t view);
+ static grub_gfxmenu_view_t term_view;
+@@ -104,6 +111,16 @@ grub_gfxmenu_view_new (const char *theme_path,
    view->title_text = grub_strdup (_("GRUB Boot Menu"));
    view->progress_message_text = 0;
    view->theme_path = 0;
@@ -129,10 +288,12 @@ index b69f099..14ad79a 100644
 +  view->pointer_size = 0;
 +  view->pointer_bitmaps[0] = 0;
 +  view->pointer_bitmaps[1] = 0;
++  view->pointer_action = GRUB_POINTER_ACTION_NONE;
++  view->hotkeys_enabled = 1;
  
    /* Set the timeout bar's frame.  */
    view->progress_message_frame.width = view->screen.width * 4 / 5;
-@@ -137,6 +146,8 @@ grub_gfxmenu_view_destroy (grub_gfxmenu_view_t view)
+@@ -137,6 +154,8 @@ grub_gfxmenu_view_destroy (grub_gfxmenu_view_t view)
      }
    grub_video_bitmap_destroy (view->raw_desktop_image);
    grub_video_bitmap_destroy (view->scaled_desktop_image);
@@ -141,7 +302,7 @@ index b69f099..14ad79a 100644
    if (view->terminal_box)
      view->terminal_box->destroy (view->terminal_box);
    grub_free (view->terminal_font_name);
-@@ -317,6 +328,300 @@ draw_message (grub_gfxmenu_view_t view)
+@@ -317,6 +336,428 @@ draw_message (grub_gfxmenu_view_t view)
    grub_font_draw_string (text, font, color, x, y);
  }
  
@@ -319,21 +480,72 @@ index b69f099..14ad79a 100644
 +  }
 +}
 +
++/* Component bounds are relative to the parent container: the offset of
++   COMPONENT's container on the screen.  */
++static void
++component_origin (grub_gui_component_t component, int *x, int *y)
++{
++  grub_gui_container_t parent;
++
++  *x = 0;
++  *y = 0;
++  for (parent = component->ops->get_parent (component); parent;
++       parent = ((grub_gui_component_t) parent)->ops->get_parent (parent))
++    {
++      grub_video_rect_t bounds;
++
++      ((grub_gui_component_t) parent)->ops->get_bounds (parent, &bounds);
++      *x += bounds.x;
++      *y += bounds.y;
++    }
++}
++
++/* The theme button (GRUB_POINTER_ACTION_*) that COMPONENT is.  */
++static int
++component_action (grub_gfxmenu_view_t view, grub_gui_component_t component)
++{
++  int action;
++
++  if (!component->ops->get_id)
++    return GRUB_POINTER_ACTION_NONE;
++  action = grub_pointer_action_of_id (component->ops->get_id (component));
++  if (grub_pointer_action_is_hotkey (action) && !view->hotkeys_enabled)
++    return GRUB_POINTER_ACTION_NONE;
++  return action;
++}
++
 +struct pointer_hit
 +{
++  grub_gfxmenu_view_t view;
 +  int x;
 +  int y;
 +  int entry;
++  int action;
 +};
 +
 +static void
 +pointer_hit_visit (grub_gui_component_t component, void *userdata)
 +{
 +  struct pointer_hit *hit = userdata;
-+  grub_gui_container_t parent;
 +  grub_gui_list_t list;
-+  int origin_x = 0, origin_y = 0;
-+  int entry;
++  int origin_x, origin_y;
++  int entry, action;
++
++  action = component_action (hit->view, component);
++  if (action != GRUB_POINTER_ACTION_NONE)
++    {
++      grub_video_rect_t bounds;
++
++      component_origin (component, &origin_x, &origin_y);
++      component->ops->get_bounds (component, &bounds);
++      origin_x += (int) bounds.x;
++      origin_y += (int) bounds.y;
++      if (hit->x >= origin_x && hit->y >= origin_y
++          && hit->x < origin_x + (int) bounds.width
++          && hit->y < origin_y + (int) bounds.height)
++        hit->action = action;
++      return;
++    }
 +
 +  if (hit->entry >= 0 || !component->ops->is_instance (component, "list"))
 +    return;
@@ -341,31 +553,100 @@ index b69f099..14ad79a 100644
 +  if (!list->ops->entry_at)
 +    return;
 +
-+  /* Component bounds are relative to the parent container.  */
-+  for (parent = component->ops->get_parent (component); parent;
-+       parent = ((grub_gui_component_t) parent)->ops->get_parent (parent))
-+    {
-+      grub_video_rect_t bounds;
-+
-+      ((grub_gui_component_t) parent)->ops->get_bounds (parent, &bounds);
-+      origin_x += bounds.x;
-+      origin_y += bounds.y;
-+    }
-+
++  component_origin (component, &origin_x, &origin_y);
 +  entry = list->ops->entry_at (list, hit->x - origin_x, hit->y - origin_y);
 +  if (entry >= 0)
 +    hit->entry = entry;
 +}
 +
++/* The entry under (X, Y) or -1, and in *ACTION the theme button there.  */
 +static int
-+pointer_entry_at (grub_gfxmenu_view_t view, int x, int y)
++pointer_entry_at (grub_gfxmenu_view_t view, int x, int y, int *action)
 +{
-+  struct pointer_hit hit = { x, y, -1 };
++  struct pointer_hit hit = { view, x, y, -1, GRUB_POINTER_ACTION_NONE };
 +
 +  if (view->canvas)
 +    grub_gui_iterate_recursively ((grub_gui_component_t) view->canvas,
 +                                  pointer_hit_visit, &hit);
-+  return hit.entry;
++  *action = hit.action;
++  /* A button drawn over the menu wins.  */
++  return hit.action != GRUB_POINTER_ACTION_NONE ? -1 : hit.entry;
++}
++
++#define MAX_BUTTON_RECTS	8
++
++struct button_visit
++{
++  grub_gfxmenu_view_t view;
++  int action;
++  const char *value;
++  grub_video_rect_t *rects;
++  int count;
++};
++
++/* Set the "hovered" property of every component of one button and collect
++   their screen rectangles for repainting.  */
++static void
++button_hover_visit (grub_gui_component_t component, void *userdata)
++{
++  struct button_visit *visit = userdata;
++  grub_video_rect_t bounds;
++  int origin_x, origin_y;
++
++  if (component_action (visit->view, component) != visit->action)
++    return;
++  component->ops->set_property (component, "hovered", visit->value);
++  grub_errno = GRUB_ERR_NONE;
++  if (visit->count >= MAX_BUTTON_RECTS)
++    return;
++  component_origin (component, &origin_x, &origin_y);
++  component->ops->get_bounds (component, &bounds);
++  bounds.x += origin_x;
++  bounds.y += origin_y;
++  visit->rects[visit->count++] = bounds;
++}
++
++static int
++set_button_hover (grub_gfxmenu_view_t view, int action, int hovered,
++                  grub_video_rect_t *rects)
++{
++  struct button_visit visit = { view, action, hovered ? "true" : "false",
++                                rects, 0 };
++
++  if (action != GRUB_POINTER_ACTION_NONE && view->canvas)
++    grub_gui_iterate_recursively ((grub_gui_component_t) view->canvas,
++                                  button_hover_visit, &visit);
++  return visit.count;
++}
++
++static void
++reset_button_visit (grub_gui_component_t component, void *userdata)
++{
++  int action;
++
++  if (!component->ops->get_id)
++    return;
++  action = grub_pointer_action_of_id (component->ops->get_id (component));
++  if (action == GRUB_POINTER_ACTION_NONE)
++    return;
++  component->ops->set_property (component, "hovered", "false");
++  if (grub_pointer_action_is_hotkey (action))
++    component->ops->set_property (component, "visible",
++                                  *(int *) userdata ? "true" : "false");
++  grub_errno = GRUB_ERR_NONE;
++}
++
++/* The view is cached and reused by every menu (submenus included), so this
++   runs each time a menu is shown: Ventoy's hotkeys only work in the main
++   menu, and their buttons are hidden everywhere else.  */
++void
++grub_gfxmenu_view_update_hotkeys (grub_gfxmenu_view_t view)
++{
++  view->hotkeys_enabled = !g_ventoy_secondary_menu_on && !g_ventoy_fn_mutex;
++  view->pointer_action = GRUB_POINTER_ACTION_NONE;
++  if (view->canvas)
++    grub_gui_iterate_recursively ((grub_gui_component_t) view->canvas,
++                                  reset_button_visit, &view->hotkeys_enabled);
 +}
 +
 +static void
@@ -380,30 +661,38 @@ index b69f099..14ad79a 100644
 +}
 +
 +int
-+grub_gfxmenu_pointer_move (void *data, int x, int y, int visible)
++grub_gfxmenu_pointer_move (void *data, int x, int y, int visible, int *action)
 +{
 +  grub_gfxmenu_view_t view = data;
-+  grub_video_rect_t rects[2];
++  grub_video_rect_t rects[2 + 2 * MAX_BUTTON_RECTS];
 +  grub_video_area_status_t area_status;
 +  unsigned region_x, region_y, region_w, region_h;
 +  int count = 0;
 +  int entry = -1;
 +  int shape = POINTER_ARROW;
++  int hover = GRUB_POINTER_ACTION_NONE;
 +  int i;
 +
 +  if (visible)
 +    {
 +      load_pointer_bitmaps (view);
-+      entry = pointer_entry_at (view, x, y);
-+      if (entry >= 0)
++      entry = pointer_entry_at (view, x, y, &hover);
++      if (entry >= 0 || hover != GRUB_POINTER_ACTION_NONE)
 +        shape = POINTER_HAND;
 +    }
++  *action = hover;
 +
-+  if (view->pointer_visible == visible
++  if (view->pointer_visible == visible && view->pointer_action == hover
 +      && (!visible || (view->pointer_x == x && view->pointer_y == y
 +                       && view->pointer_shape == shape)))
 +    return entry;
 +
++  if (view->pointer_action != hover)
++    {
++      count += set_button_hover (view, view->pointer_action, 0, rects + count);
++      count += set_button_hover (view, hover, 1, rects + count);
++      view->pointer_action = hover;
++    }
 +  if (view->pointer_visible && pointer_rect (view, &rects[count]))
 +    count++;
 +  view->pointer_visible = visible;
@@ -442,7 +731,7 @@ index b69f099..14ad79a 100644
  void
  grub_gfxmenu_view_redraw (grub_gfxmenu_view_t view,
  			  const grub_video_rect_t *region)
-@@ -337,6 +642,8 @@ grub_gfxmenu_view_redraw (grub_gfxmenu_view_t view,
+@@ -337,6 +778,8 @@ grub_gfxmenu_view_redraw (grub_gfxmenu_view_t view,
    draw_title (view);
    if (grub_video_have_common_points (&view->progress_message_frame, region))
      draw_message (view);
@@ -452,7 +741,7 @@ index b69f099..14ad79a 100644
    if (area_status == GRUB_VIDEO_AREA_ENABLED)
      grub_video_set_area_status (GRUB_VIDEO_AREA_ENABLED);
 diff --git a/grub-core/normal/menu.c b/grub-core/normal/menu.c
-index d493479..b2d5872 100644
+index d493479..4dee8d6 100644
 --- a/grub-core/normal/menu.c
 +++ b/grub-core/normal/menu.c
 @@ -34,9 +34,14 @@
@@ -470,7 +759,7 @@ index d493479..b2d5872 100644
  int g_ventoy_menu_refresh = 0;
  int g_ventoy_memdisk_mode = 0;
  int g_ventoy_iso_raw = 0;
-@@ -584,6 +589,182 @@ grub_menu_register_viewer (struct grub_menu_viewer *viewer)
+@@ -584,6 +589,225 @@ grub_menu_register_viewer (struct grub_menu_viewer *viewer)
    viewers = viewer;
  }
  
@@ -483,6 +772,10 @@ index d493479..b2d5872 100644
 +#define MENU_POINTER_ACTIVITY	(GRUB_TERM_EXTENDED | 0x7f)
 +/* Pointer redraws are throttled; clicks are never delayed.  */
 +#define MENU_POINTER_REDRAW_MS	10
++/* Pseudo keys: theme power buttons (see grub/pointer.h).  */
++#define MENU_POINTER_REBOOT	(GRUB_TERM_EXTENDED | 0x7c)
++#define MENU_POINTER_HALT	(GRUB_TERM_EXTENDED | 0x7d)
++#define MENU_POINTER_FWSETUP	(GRUB_TERM_EXTENDED | 0x7e)
 +
 +static int menu_pointer_visible;
 +static int menu_pointer_x;
@@ -492,6 +785,7 @@ index d493479..b2d5872 100644
 +static grub_uint64_t menu_pointer_last_draw;
 +static unsigned menu_pointer_armed;
 +static int menu_pointer_armed_entry = -1;
++static int menu_pointer_armed_action = GRUB_POINTER_ACTION_NONE;
 +
 +static int
 +menu_pointer_supported (void)
@@ -504,20 +798,26 @@ index d493479..b2d5872 100644
 +  return 0;
 +}
 +
-+/* Draw the pointer at its current position and return the entry under it.  */
++/* Draw the pointer at its current position and return the entry under it,
++   and in *ACTION the theme button under it.  */
 +static int
-+menu_pointer_move (void)
++menu_pointer_move (int *action)
 +{
 +  struct grub_menu_viewer *cur;
 +  int entry = -1;
 +
++  *action = GRUB_POINTER_ACTION_NONE;
 +  for (cur = viewers; cur; cur = cur->next)
 +    if (cur->pointer_move)
 +      {
++        int button = GRUB_POINTER_ACTION_NONE;
 +        int found = cur->pointer_move (cur->data, menu_pointer_x,
-+                                       menu_pointer_y, menu_pointer_visible);
++                                       menu_pointer_y, menu_pointer_visible,
++                                       &button);
 +        if (found >= 0)
 +          entry = found;
++        if (button != GRUB_POINTER_ACTION_NONE)
++          *action = button;
 +      }
 +
 +  menu_pointer_dirty = 0;
@@ -534,6 +834,26 @@ index d493479..b2d5872 100644
 +  while (extra-- > 0)
 +    ventoy_menu_push_key (key);
 +  return key;
++}
++
++/* The key that a theme button stands for.  */
++static int
++menu_pointer_action_key (int action)
++{
++  switch (action)
++    {
++    case GRUB_POINTER_ACTION_F1: return GRUB_TERM_KEY_F1;
++    case GRUB_POINTER_ACTION_F2: return GRUB_TERM_KEY_F2;
++    case GRUB_POINTER_ACTION_F3: return GRUB_TERM_KEY_F3;
++    case GRUB_POINTER_ACTION_F4: return GRUB_TERM_KEY_F4;
++    case GRUB_POINTER_ACTION_F5: return GRUB_TERM_KEY_F5;
++    case GRUB_POINTER_ACTION_F6: return GRUB_TERM_KEY_F6;
++    case GRUB_POINTER_ACTION_LANGUAGE: return 'l';
++    case GRUB_POINTER_ACTION_REBOOT: return MENU_POINTER_REBOOT;
++    case GRUB_POINTER_ACTION_HALT: return MENU_POINTER_HALT;
++    case GRUB_POINTER_ACTION_FWSETUP: return MENU_POINTER_FWSETUP;
++    default: return GRUB_TERM_NO_KEY;
++    }
 +}
 +
 +/* Viewers without pointer support (text menu): clicks act as keys.  */
@@ -590,13 +910,15 @@ index d493479..b2d5872 100644
 +  if (state.pressed || state.released)
 +    {
 +      /* Hit-test again: the list may have scrolled under a still pointer.  */
-+      int entry = menu_pointer_move ();
++      int action;
++      int entry = menu_pointer_move (&action);
 +
 +      menu_pointer_hover = 0;
 +      if (state.pressed & GRUB_POINTER_BUTTON_LEFT)
 +        {
 +          menu_pointer_armed |= GRUB_POINTER_BUTTON_LEFT;
 +          menu_pointer_armed_entry = entry;
++          menu_pointer_armed_action = action;
 +        }
 +      if (state.pressed & GRUB_POINTER_BUTTON_RIGHT)
 +        menu_pointer_armed |= GRUB_POINTER_BUTTON_RIGHT;
@@ -604,6 +926,12 @@ index d493479..b2d5872 100644
 +      if ((state.released & menu_pointer_armed & GRUB_POINTER_BUTTON_LEFT))
 +        {
 +          menu_pointer_armed &= ~GRUB_POINTER_BUTTON_LEFT;
++          if (action != GRUB_POINTER_ACTION_NONE
++              && action == menu_pointer_armed_action)
++            {
++              menu_pointer_armed_action = GRUB_POINTER_ACTION_NONE;
++              return menu_pointer_action_key (action);
++            }
 +          if (entry >= 0 && entry == menu_pointer_armed_entry)
 +            {
 +              if (entry != *current_entry)
@@ -624,7 +952,8 @@ index d493479..b2d5872 100644
 +           && grub_get_time_ms () - menu_pointer_last_draw
 +              >= MENU_POINTER_REDRAW_MS)
 +    {
-+      int entry = menu_pointer_move ();
++      int action;
++      int entry = menu_pointer_move (&action);
 +
 +      if (menu_pointer_hover && entry >= 0 && entry != *current_entry)
 +        {
@@ -643,17 +972,20 @@ index d493479..b2d5872 100644
 +static void
 +menu_pointer_reset (void)
 +{
++  int action;
++
 +  menu_pointer_armed = 0;
 +  menu_pointer_armed_entry = -1;
++  menu_pointer_armed_action = GRUB_POINTER_ACTION_NONE;
 +  menu_pointer_hover = 0;
 +  if (menu_pointer_visible)
-+    menu_pointer_move ();
++    menu_pointer_move (&action);
 +}
 +
  static int
  menuentry_eq (const char *id, const char *spec)
  {
-@@ -786,6 +967,7 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
+@@ -786,6 +1010,7 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
   refresh:
    menu_set_chosen_tip(menu, current_entry);
    menu_init (current_entry, menu, nested);
@@ -661,7 +993,7 @@ index d493479..b2d5872 100644
  
    /* Initialize the time.  */
    saved_time = grub_get_time_ms ();
-@@ -823,7 +1005,11 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
+@@ -823,7 +1048,11 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
      if (g_vt_key_num > 0) {
          c = ventoy_menu_pop_key();
      } else {
@@ -673,18 +1005,30 @@ index d493479..b2d5872 100644
      }
  
        /* Negative values are returned on error. */
-@@ -838,6 +1024,9 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
+@@ -838,6 +1067,21 @@ run_menu (grub_menu_t menu, int nested, int *auto_boot)
  
  	  switch (c)
  	    {
 +	    case MENU_POINTER_ACTIVITY:
 +	      break;
 +
++	    case MENU_POINTER_REBOOT:
++	    case MENU_POINTER_HALT:
++	    case MENU_POINTER_FWSETUP:
++	      menu_fini ();
++	      grub_script_execute_sourcecode (c == MENU_POINTER_REBOOT ? "reboot"
++	                                      : c == MENU_POINTER_HALT ? "halt"
++	                                      : "fwsetup");
++	      /* Only back here if the firmware refused (fwsetup).  */
++	      grub_print_error ();
++	      grub_errno = GRUB_ERR_NONE;
++	      goto refresh;
++
  	    case GRUB_TERM_KEY_HOME:
  	    case GRUB_TERM_CTRL | 'a':
  	      current_entry = 0;
 diff --git a/grub-core/term/efi/mouse.c b/grub-core/term/efi/mouse.c
-index 0d39817..899a4ea 100644
+index 0d39817..fd86dde 100644
 --- a/grub-core/term/efi/mouse.c
 +++ b/grub-core/term/efi/mouse.c
 @@ -16,14 +16,31 @@
@@ -743,7 +1087,7 @@ index 0d39817..899a4ea 100644
  typedef struct
  {
    grub_efi_uint64_t x;
-@@ -60,180 +83,518 @@ struct grub_efi_simple_pointer_protocol
+@@ -60,180 +83,549 @@ struct grub_efi_simple_pointer_protocol
                                grub_efi_boolean_t extended_verification);
    grub_efi_status_t (*get_state) (struct grub_efi_simple_pointer_protocol *this,
                                    grub_efi_mouse_state *state);
@@ -800,6 +1144,10 @@ index 0d39817..899a4ea 100644
 +  int has_last;
 +  grub_uint64_t last_x;
 +  grub_uint64_t last_y;
++  /* The console splitter's virtual device (ConIn handle): it merges every
++     physical device of its kind, so it is only read when the firmware
++     publishes no physical one.  */
++  int console;
 +};
 +
 +/* Firmware rescans for hot-plugged devices at most this often.  */
@@ -958,6 +1306,8 @@ index 0d39817..899a4ea 100644
 +      devices[num_devices].has_last = 0;
 +      devices[num_devices].last_x = 0;
 +      devices[num_devices].last_y = 0;
++      devices[num_devices].console
++        = (handles[i] == grub_efi_system_table->console_in_handler);
 +      num_devices++;
 +
 +      /* A quick reset (no extended verification) clears stale movement.  */
@@ -1025,23 +1375,31 @@ index 0d39817..899a4ea 100644
 +static grub_int64_t
 +counts_to_subpx (grub_efi_int32_t counts, grub_uint64_t counts_per_mm,
 +                 int speed)
- {
--  grub_efi_mouse_prot_t *mouse_input = NULL;
--  if (term->data)
++{
 +  grub_int64_t lines = screen_height < 600 ? 600 : screen_height;
-+  grub_int64_t numerator;
++  grub_int64_t numerator, limit;
 +  grub_uint64_t denominator;
 +
 +  if (!counts_per_mm)
 +    counts_per_mm = DEFAULT_COUNTS_PER_MM;
-+  /* Keep the arithmetic far from overflow with broken firmware values.  */
-+  if (counts > 32767)
-+    counts = 32767;
-+  else if (counts < -32767)
-+    counts = -32767;
++  else if (counts_per_mm > 0xffffffffULL)
++    counts_per_mm = 0xffffffffULL;
++  if (lines > 8640)
++    lines = 8640;
++  /* Keep the arithmetic far from overflow with broken firmware values:
++     at most 64 mm per read.  The limit follows the resolution because the
++     console splitter reports counts at its own resolution (65536 per mm),
++     so a fixed limit would swallow most of the movement.  */
++  limit = (grub_int64_t) counts_per_mm * 64;
++  if (limit > (1LL << 28))
++    limit = 1LL << 28;
++  numerator = counts;
++  if (numerator > limit)
++    numerator = limit;
++  else if (numerator < -limit)
++    numerator = -limit;
 +
-+  numerator = (grub_int64_t) counts * SUBPX * DEFAULT_COUNTS_PER_MM
-+              * speed * lines;
++  numerator = numerator * SUBPX * DEFAULT_COUNTS_PER_MM * speed * lines;
 +  denominator = counts_per_mm * 100 * 1080;
 +  return sdiv64 (numerator, denominator);
 +}
@@ -1070,7 +1428,9 @@ index 0d39817..899a4ea 100644
 +
 +static int
 +clamp (int value, unsigned size)
-+{
+ {
+-  grub_efi_mouse_prot_t *mouse_input = NULL;
+-  if (term->data)
 +  if (value < 0 || !size)
      return 0;
 -  mouse_input = grub_efi_mouse_prot_init ();
@@ -1129,6 +1489,7 @@ index 0d39817..899a4ea 100644
 +  unsigned buttons = 0;
 +  int old_x, old_y;
 +  int speed;
++  int physical[2] = { 0, 0 };
 +  grub_size_t i;
 +
 +  update_screen_size ();
@@ -1136,11 +1497,23 @@ index 0d39817..899a4ea 100644
 +  speed = env_int ("pointer_speed", 100, 10, 1000);
 +
 +  for (i = 0; i < num_devices; i++)
++    if (!devices[i].console)
++      physical[devices[i].absolute ? 1 : 0] = 1;
++
++  for (i = 0; i < num_devices; i++)
 +    {
 +      struct pointer_device *dev = &devices[i];
-+      void *protocol = device_protocol (dev);
++      void *protocol;
 +      grub_efi_status_t status;
 +
++      /* Reading the splitter as well would take the events of the physical
++         device, and each would keep stale buttons of the other.  */
++      if (dev->console && physical[dev->absolute ? 1 : 0])
++        {
++          dev->buttons = 0;
++          continue;
++        }
++      protocol = device_protocol (dev);
 +      if (!protocol)
 +        {
 +          dev->buttons = 0;
@@ -1350,22 +1723,24 @@ index 0d39817..899a4ea 100644
 +      if (devices[i].absolute)
 +        {
 +          grub_efi_absolute_pointer_protocol_t *p = protocol;
-+          grub_printf ("  [%u] absolute x=%llu..%llu y=%llu..%llu attr=0x%x\n",
++          grub_printf ("  [%u] absolute x=%llu..%llu y=%llu..%llu attr=0x%x%s\n",
 +                       (unsigned) i,
 +                       p->mode ? (unsigned long long) p->mode->min_x : 0ULL,
 +                       p->mode ? (unsigned long long) p->mode->max_x : 0ULL,
 +                       p->mode ? (unsigned long long) p->mode->min_y : 0ULL,
 +                       p->mode ? (unsigned long long) p->mode->max_y : 0ULL,
-+                       p->mode ? (unsigned) p->mode->attributes : 0U);
++                       p->mode ? (unsigned) p->mode->attributes : 0U,
++                       devices[i].console ? " (console)" : "");
 +        }
 +      else
 +        {
 +          grub_efi_simple_pointer_protocol_t *p = protocol;
-+          grub_printf ("  [%u] relative resolution x=%llu y=%llu z=%llu\n",
++          grub_printf ("  [%u] relative resolution x=%llu y=%llu z=%llu%s\n",
 +                       (unsigned) i,
 +                       p->mode ? (unsigned long long) p->mode->x : 0ULL,
 +                       p->mode ? (unsigned long long) p->mode->y : 0ULL,
-+                       p->mode ? (unsigned long long) p->mode->z : 0ULL);
++                       p->mode ? (unsigned long long) p->mode->z : 0ULL,
++                       devices[i].console ? " (console)" : "");
 +        }
 +    }
 +  grub_printf ("Screen: %ux%u, pointer_speed=%d\n", screen_width, screen_height,
@@ -1396,7 +1771,7 @@ index 0d39817..899a4ea 100644
  
  static struct grub_term_input grub_mouse_term_input =
  {
-@@ -245,16 +606,19 @@ static struct grub_term_input grub_mouse_term_input =
+@@ -245,16 +637,19 @@ static struct grub_term_input grub_mouse_term_input =
  GRUB_MOD_INIT(mouse)
  {
    grub_term_register_input ("mouse", &grub_mouse_term_input);
@@ -1522,19 +1897,21 @@ index 9834241..6f6179c 100644
  grub_err_t
  grub_video_create_render_target (struct grub_video_render_target **result,
 diff --git a/include/grub/gfxmenu_view.h b/include/grub/gfxmenu_view.h
-index 56c0d17..83a6eae 100644
+index 56c0d17..a326b96 100644
 --- a/include/grub/gfxmenu_view.h
 +++ b/include/grub/gfxmenu_view.h
-@@ -63,6 +63,8 @@ void
+@@ -63,6 +63,10 @@ void
  grub_gfxmenu_set_chosen_entry (int entry, void *data);
  void
  grub_gfxmenu_scroll_chosen_entry (void *data, int diren);
 +int
-+grub_gfxmenu_pointer_move (void *data, int x, int y, int visible);
++grub_gfxmenu_pointer_move (void *data, int x, int y, int visible, int *action);
++void
++grub_gfxmenu_view_update_hotkeys (grub_gfxmenu_view_t view);
  
  grub_err_t grub_font_draw_string (const char *str,
  				  grub_font_t font,
-@@ -123,6 +125,14 @@ struct grub_gfxmenu_view
+@@ -123,6 +127,18 @@ struct grub_gfxmenu_view
    int first_timeout;
  
    int *menu_title_offset;
@@ -1546,6 +1923,10 @@ index 56c0d17..83a6eae 100644
 +  int pointer_shape;
 +  int pointer_size;
 +  struct grub_video_bitmap *pointer_bitmaps[2];
++  /* Theme button under the pointer (GRUB_POINTER_ACTION_*), and whether
++     the Ventoy hotkey buttons work in this menu.  */
++  int pointer_action;
++  int hotkeys_enabled;
  };
  
  #endif /* ! GRUB_GFXMENU_VIEW_HEADER */
@@ -1564,25 +1945,26 @@ index 3657623..cfeb594 100644
  
  struct grub_gui_progress_ops
 diff --git a/include/grub/menu_viewer.h b/include/grub/menu_viewer.h
-index f068af9..20a28b1 100644
+index f068af9..394cd14 100644
 --- a/include/grub/menu_viewer.h
 +++ b/include/grub/menu_viewer.h
-@@ -35,6 +35,9 @@ struct grub_menu_viewer
+@@ -35,6 +35,10 @@ struct grub_menu_viewer
    void (*print_timeout) (int timeout, void *data);
    void (*clear_timeout) (void *data);
    void (*fini) (void *fini);
 +  /* Optional pointer support: draw (or hide) the pointer with its hotspot
-+     at X/Y and return the entry under it, or -1.  */
-+  int (*pointer_move) (void *data, int x, int y, int visible);
++     at X/Y and return the entry under it, or -1.  *ACTION receives the
++     theme button under it (GRUB_POINTER_ACTION_*, see grub/pointer.h).  */
++  int (*pointer_move) (void *data, int x, int y, int visible, int *action);
  };
  
  void grub_menu_register_viewer (struct grub_menu_viewer *viewer);
 diff --git a/include/grub/pointer.h b/include/grub/pointer.h
 new file mode 100644
-index 0000000..0803b6f
+index 0000000..320871a
 --- /dev/null
 +++ b/include/grub/pointer.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,119 @@
 +/* pointer.h - Mouse/touch pointer interface used by the graphical menu.  */
 +/*
 + *  Pointer support for the Ventoy GRUB graphical menu (WinSlim).
@@ -1641,6 +2023,65 @@ index 0000000..0803b6f
 +   terminal input stays quiet meanwhile so that events are not consumed
 +   twice.  */
 +extern int grub_pointer_menu_active;
++
++/* Theme buttons.  A theme component (image or label) whose id names an
++   action acts as a button: a click on it (press and release over it) runs
++   the action, and an image with "hover_file" shows that picture while the
++   pointer is over it.
++
++     vtoy_hotkey_f1 ... vtoy_hotkey_f6, vtoy_hotkey_l
++         The same as pressing that Ventoy hotkey.  Ventoy only accepts its
++         hotkeys in the main menu, so elsewhere these are hidden.
++     vtoy_power_reboot, vtoy_power_halt, vtoy_power_fwsetup
++         Restart, power off, or restart into the firmware setup.  */
++enum
++  {
++    GRUB_POINTER_ACTION_NONE = 0,
++    GRUB_POINTER_ACTION_F1,
++    GRUB_POINTER_ACTION_F2,
++    GRUB_POINTER_ACTION_F3,
++    GRUB_POINTER_ACTION_F4,
++    GRUB_POINTER_ACTION_F5,
++    GRUB_POINTER_ACTION_F6,
++    GRUB_POINTER_ACTION_LANGUAGE,
++    GRUB_POINTER_ACTION_REBOOT,
++    GRUB_POINTER_ACTION_HALT,
++    GRUB_POINTER_ACTION_FWSETUP
++  };
++
++static inline int
++grub_pointer_action_is_hotkey (int action)
++{
++  return action >= GRUB_POINTER_ACTION_F1
++         && action <= GRUB_POINTER_ACTION_LANGUAGE;
++}
++
++/* The action of a theme component id, or GRUB_POINTER_ACTION_NONE.  */
++static inline int
++grub_pointer_action_of_id (const char *id)
++{
++  static const char *const names[] =
++    {
++      "vtoy_hotkey_f1", "vtoy_hotkey_f2", "vtoy_hotkey_f3",
++      "vtoy_hotkey_f4", "vtoy_hotkey_f5", "vtoy_hotkey_f6",
++      "vtoy_hotkey_l", "vtoy_power_reboot", "vtoy_power_halt",
++      "vtoy_power_fwsetup"
++    };
++  unsigned i;
++
++  if (!id || id[0] != 'v')
++    return GRUB_POINTER_ACTION_NONE;
++  for (i = 0; i < sizeof (names) / sizeof (names[0]); i++)
++    {
++      const char *a = names[i], *b = id;
++
++      while (*a && *a == *b)
++        a++, b++;
++      if (!*a && !*b)
++        return GRUB_POINTER_ACTION_F1 + (int) i;
++    }
++  return GRUB_POINTER_ACTION_NONE;
++}
 +
 +#endif /* ! GRUB_POINTER_HEADER */
 diff --git a/include/grub/video.h b/include/grub/video.h

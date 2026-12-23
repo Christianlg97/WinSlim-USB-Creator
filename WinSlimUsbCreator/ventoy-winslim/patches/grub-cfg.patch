@@ -2,10 +2,11 @@ diff --git a/grub/grub.cfg b/grub/grub.cfg
 index 4d530b8..38e0de9 100644
 --- a/grub/grub.cfg
 +++ b/grub/grub.cfg
-@@ -2622,6 +2622,26 @@ fi
+@@ -2622,6 +2622,27 @@ fi
  #Update Secure Boot Policy
  vt_update_sb_policy
  
++#WinSlim-Revision: 1
 +#WinSlim: mouse pointer support. Hand over to the pointer-enabled GRUB built
 +#from this same Ventoy release; it runs this grub.cfg again with
 +#vtoy_pointer_grub set. Skipped with the strict Secure Boot policy, which only
@@ -29,7 +30,7 @@ index 4d530b8..38e0de9 100644
  
  if [ -n "$VTOY_MENU_LANGUAGE" ]; then
      vt_init_menu_lang "$VTOY_MENU_LANGUAGE"
-@@ -2704,6 +2724,10 @@ fi
+@@ -2704,6 +2725,10 @@ fi
  if [ "$grub_platform" = "efi" ]; then
      set mouse_delta=4000
      # terminal_input --append mouse

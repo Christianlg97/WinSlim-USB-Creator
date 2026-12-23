@@ -78,8 +78,8 @@ const ISO_ALREADY_DOWNLOADED_MESSAGE: &str = "La última ISO ya está descargada
 const ISO_ALREADY_VERIFIED_MESSAGE: &str =
     "La ISO ya estaba descargada y se ha verificado su integridad.";
 const DOWNLOAD_COMPLETED_MESSAGE: &str = "Descarga completada y verificada.";
-/// El MD5 de referencia es el del RSS de SourceForge o, para una ISO publicada solo
-/// en Internet Archive, el que calcula Internet Archive.
+/// El MD5 de referencia es el del RSS de SourceForge o, para una ISO que no está en su
+/// RSS, el que calcula Internet Archive (los dos coinciden si es la misma ISO).
 const MD5_MISMATCH_MESSAGE: &str = "La suma MD5 de la descarga no coincide con la publicada. Se ha descartado la descarga; vuelve a iniciarla para repetirla.";
 const ISO_VERIFIED_MESSAGE: &str = "Integridad de la ISO verificada.";
 const VERIFICATION_CANCELLED_MESSAGE: &str =
@@ -140,7 +140,7 @@ const MIRROR_RELEASES_API: &str =
     "https://api.github.com/repos/Christianlg97/WinSlim_Mirroring/releases?per_page=100";
 /// Descarga alternativa (Google Drive): el botón la abre en el navegador.
 const ALTERNATIVE_RELEASE_TAG: &str = "Gdrive";
-/// Internet Archive: respaldo de SourceForge en la descarga directa.
+/// Internet Archive: servidor principal de la descarga directa («Mirror 1»).
 const ARCHIVE_RELEASE_TAG: &str = "IArchive";
 const ARCHIVE_METADATA_API: &str = "https://archive.org/metadata";
 /// Una consulta correcta de las releases se reutiliza este tiempo: cada comprobación
@@ -153,8 +153,8 @@ const ARCHIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECT_UNAVAILABLE_MESSAGE: &str =
     "La ISO no está disponible para descarga directa. Prueba con la descarga alternativa externa.";
-const ARCHIVE_FALLBACK_MESSAGE: &str =
-    "SourceForge no está disponible: ISO más reciente encontrada en Internet Archive.";
+const SOURCEFORGE_FALLBACK_MESSAGE: &str =
+    "Internet Archive no está disponible: ISO más reciente encontrada en SourceForge.";
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Iso {
     name: String,
@@ -168,27 +168,28 @@ struct Iso {
     archive_url: Option<String>,
 }
 
-/// Servidor de la descarga directa (en la aplicación). Internet Archive solo se usa
-/// cuando SourceForge no ofrece la ISO.
+/// Servidor de la descarga directa (en la aplicación): Internet Archive («Mirror 1»,
+/// el principal) y SourceForge («Mirror 2», solo cuando Internet Archive no ofrece la
+/// ISO). Internet Archive es más rápido y se cae menos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectSource {
-    SourceForge,
     InternetArchive,
+    SourceForge,
 }
 
 impl DirectSource {
     /// Marca en el paso 01 este servidor como disponible («Mirror 1» o «Mirror 2»).
     fn show_available(self, window: &MainWindow) {
         match self {
-            Self::SourceForge => window.set_sourceforge_availability(1),
             Self::InternetArchive => window.set_archive_availability(1),
+            Self::SourceForge => window.set_sourceforge_availability(1),
         }
     }
 
     fn log_name(self) -> &'static str {
         match self {
-            Self::SourceForge => "sourceforge",
             Self::InternetArchive => "internet_archive",
+            Self::SourceForge => "sourceforge",
         }
     }
 }
@@ -203,32 +204,32 @@ struct DirectIso {
 /// Resultado de comprobar la descarga directa de la última ISO en los dos servidores.
 #[derive(Debug)]
 struct DirectCheck {
-    /// ISO que se ofrece y servidor que la sirve (SourceForge si puede); el error de
-    /// SourceForge si ninguno la sirve.
+    /// ISO que se ofrece y servidor que la sirve (Internet Archive si puede); el error
+    /// de Internet Archive si ninguno la sirve.
     found: Result<DirectIso, String>,
-    /// Internet Archive sirve esa misma ISO, también cuando la sirve SourceForge.
-    archive: bool,
+    /// SourceForge sirve esa misma ISO, también cuando la sirve Internet Archive.
+    sourceforge: bool,
 }
 
 impl DirectCheck {
     /// Valores de `sourceforge-availability` y `archive-availability`.
     fn ui_values(&self) -> (i32, i32) {
-        let sourceforge = matches!(
+        let archive = matches!(
             self.found,
             Ok(DirectIso {
-                source: DirectSource::SourceForge,
+                source: DirectSource::InternetArchive,
                 ..
             })
         );
         (
-            if sourceforge { 1 } else { -1 },
-            if self.archive { 1 } else { -1 },
+            if self.sourceforge { 1 } else { -1 },
+            if archive { 1 } else { -1 },
         )
     }
 }
 
-/// Indicadores del paso 01 («Mirror 1», «Mirror 2» y descarga alternativa externa): `-1` no
-/// disponible, `0` comprobando, `1` disponible.
+/// Indicadores del paso 01 («Mirror 1» = Internet Archive, «Mirror 2» = SourceForge y
+/// descarga alternativa externa): `-1` no disponible, `0` comprobando, `1` disponible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Availability {
     sourceforge: i32,
@@ -276,8 +277,8 @@ struct Volume {
     #[serde(default)]
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     mount_path: Option<String>,
+    /// Linux: `/dev/sdX1`. Windows: ruta del volumen (`\\?\Volume{…}\`).
     #[serde(default)]
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
     device_path: Option<String>,
     label: Option<String>,
     file_system: Option<String>,
@@ -974,32 +975,19 @@ fn check_archive_iso() -> Result<Iso, String> {
     Ok(archived)
 }
 
-/// Une las comprobaciones de los dos servidores. `sourceforge` es la ISO del RSS
-/// (`listed`) si SourceForge la sirve y `archived`, la de la release `IArchive` si
-/// Internet Archive la sirve. Se ofrece la de SourceForge, con el enlace de Internet
-/// Archive si es la misma; si SourceForge no sirve ninguna, la de Internet Archive (con
-/// los datos del RSS si es la misma). Si ninguno la sirve, el error de SourceForge.
+/// Une las comprobaciones de los dos servidores. `archived` es la ISO de la release
+/// `IArchive` si Internet Archive la sirve y `sourceforge`, la del RSS (`listed`) si
+/// SourceForge la sirve. Se ofrece la de Internet Archive (con los datos y el enlace
+/// del RSS si es la misma, para que SourceForge quede de respaldo); si Internet Archive
+/// no sirve ninguna, la de SourceForge. Si ninguno la sirve, el error de Internet Archive.
 fn direct_check_result(
     listed: Option<&Iso>,
     sourceforge: Result<Iso, String>,
     archived: Result<Iso, String>,
 ) -> DirectCheck {
-    match (sourceforge, archived) {
-        (Ok(iso), archived) => {
-            let archive_url = archived
-                .ok()
-                .filter(|archived| same_iso(&iso, archived))
-                .and_then(|archived| archived.archive_url);
-            DirectCheck {
-                archive: archive_url.is_some(),
-                found: Ok(DirectIso {
-                    iso: Iso { archive_url, ..iso },
-                    source: DirectSource::SourceForge,
-                }),
-            }
-        }
-        (Err(_), Ok(archived)) => DirectCheck {
-            archive: true,
+    match (archived, sourceforge) {
+        (Ok(archived), sourceforge) => DirectCheck {
+            sourceforge: sourceforge.is_ok_and(|iso| same_iso(&iso, &archived)),
             found: Ok(DirectIso {
                 iso: match listed {
                     Some(iso) if same_iso(iso, &archived) => Iso {
@@ -1011,16 +999,23 @@ fn direct_check_result(
                 source: DirectSource::InternetArchive,
             }),
         },
+        (Err(_), Ok(iso)) => DirectCheck {
+            sourceforge: true,
+            found: Ok(DirectIso {
+                iso,
+                source: DirectSource::SourceForge,
+            }),
+        },
         (Err(error), Err(_)) => DirectCheck {
-            archive: false,
+            sourceforge: false,
             found: Err(error),
         },
     }
 }
 
-/// Comprueba a la vez si SourceForge sirve la ISO de su RSS (`listed`, con los
-/// reintentos de `confirm_download_available`) y si Internet Archive sirve la de la
-/// release `IArchive`. El paso 01 muestra los dos por separado.
+/// Comprueba a la vez si Internet Archive sirve la ISO de la release `IArchive` y si
+/// SourceForge sirve la de su RSS (`listed`, con los reintentos de
+/// `confirm_download_available`). El paso 01 muestra los dos por separado.
 fn check_direct_download(listed: &Result<Iso, String>) -> DirectCheck {
     let (sourceforge, archived) = thread::scope(|scope| {
         let archived = scope.spawn(check_archive_iso);
@@ -1032,25 +1027,25 @@ fn check_direct_download(listed: &Result<Iso, String>) -> DirectCheck {
             .unwrap_or_else(|_| Err("La comprobación de Internet Archive falló".into()));
         (sourceforge, archived)
     });
-    if let Err(error) = &sourceforge {
+    if let Err(error) = &archived {
         log_event(format!(
-            "WARNING etapa=comprobar_servidor servidor=sourceforge iso_disponible=false detalle={error}"
+            "WARNING etapa=comprobar_servidor servidor=internet_archive iso_disponible=false detalle={error}"
         ));
     }
-    match (&sourceforge, &archived) {
+    match (&archived, &sourceforge) {
         (_, Err(error)) => log_event(format!(
-            "WARNING etapa=comprobar_servidor servidor=internet_archive iso_disponible=false detalle={error}"
+            "WARNING etapa=comprobar_servidor servidor=sourceforge iso_disponible=false detalle={error}"
         )),
-        (Ok(iso), Ok(archived)) if !same_iso(iso, archived) => log_event(format!(
-            "WARNING etapa=comprobar_servidor servidor=internet_archive iso_disponible=false detalle=publica otra ISO ({})",
-            archived.name
+        (Ok(archived), Ok(iso)) if !same_iso(iso, archived) => log_event(format!(
+            "WARNING etapa=comprobar_servidor servidor=sourceforge iso_disponible=false detalle=publica otra ISO ({})",
+            iso.name
         )),
         _ => {}
     }
     direct_check_result(listed.as_ref().ok(), sourceforge, archived)
 }
 
-/// Ni SourceForge ni Internet Archive ofrecen la ISO: marca la descarga directa como no
+/// Ni Internet Archive ni SourceForge ofrecen la ISO: marca la descarga directa como no
 /// disponible y comprueba si queda la alternativa. Devuelve si está disponible.
 fn report_direct_unavailable(weak: slint::Weak<MainWindow>) -> bool {
     ui(weak.clone(), |window| Availability::CHECKING.show(&window));
@@ -1920,23 +1915,27 @@ fn download_iso_to_inner(
     })
 }
 
-/// Enlace de la descarga de una conexión: el espejo de SourceForge o, si SourceForge
-/// no lo da (o la ISO no está allí), el de Internet Archive comprobado para esta ISO.
+/// Enlace de la descarga de una conexión: el de Internet Archive comprobado para esta
+/// ISO si responde o, si no (o la ISO no está allí), el espejo de SourceForge. Se
+/// comprueba en cada intento: si solo se probara al fallar la descarga, un Internet
+/// Archive caído agotaría los reintentos sin llegar a probar SourceForge.
 fn resolve_direct_download(iso: &Iso) -> Result<(String, DirectSource), String> {
-    let sourceforge = if iso.url.is_empty() {
-        Err("La ISO no está publicada en SourceForge".to_owned())
-    } else {
-        resolve_download(iso)
-    };
-    match (sourceforge, &iso.archive_url) {
-        (Ok(url), _) => Ok((url, DirectSource::SourceForge)),
-        (Err(error), Some(url)) => {
-            log_event(format!(
-                "WARNING etapa=resolver_enlace sourceforge_no_disponible={error} usar=internet_archive"
-            ));
-            Ok((url.clone(), DirectSource::InternetArchive))
+    let archive = match &iso.archive_url {
+        Some(url) => {
+            check_download_available_at(url, iso, ARCHIVE_CONNECT_TIMEOUT, ARCHIVE_READ_TIMEOUT)
+                .map(|()| url.clone())
         }
-        (Err(error), None) => Err(error),
+        None => Err("La ISO no está publicada en Internet Archive".to_owned()),
+    };
+    match archive {
+        Ok(url) => Ok((url, DirectSource::InternetArchive)),
+        Err(error) if !iso.url.is_empty() => {
+            log_event(format!(
+                "WARNING etapa=resolver_enlace internet_archive_no_disponible={error} usar=sourceforge"
+            ));
+            resolve_download(iso).map(|url| (url, DirectSource::SourceForge))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -2137,9 +2136,9 @@ fn check_servers(direct_check: impl FnOnce() -> DirectCheck) -> (DirectCheck, Av
         let check = direct_check();
         match &check.found {
             Ok(found) => log_event(format!(
-                "INFO etapa=comprobar_servidor iso_disponible=true servidor={} internet_archive={} iso={}",
+                "INFO etapa=comprobar_servidor iso_disponible=true servidor={} sourceforge={} iso={}",
                 found.source.log_name(),
-                check.archive,
+                check.sourceforge,
                 found.iso.name
             )),
             Err(error) => log_event(format!(
@@ -2354,17 +2353,70 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// Lo que pide el usuario en el paso 03 (`request-prepare` de la interfaz).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareMode {
+    /// Instalar Ventoy si no está; si está, solo copiar la ISO.
+    Default,
+    /// Formatear y preparar de nuevo.
+    Reinstall,
+    /// Actualizar el Ventoy del USB (sin borrar datos) y copiar la ISO.
+    UpdateAndCopy,
+    /// Solo actualizar el Ventoy del USB; no se copia ninguna ISO.
+    UpdateOnly,
+}
+
+impl PrepareMode {
+    fn from_ui(value: i32) -> Self {
+        match value {
+            1 => Self::Reinstall,
+            2 => Self::UpdateAndCopy,
+            3 => Self::UpdateOnly,
+            _ => Self::Default,
+        }
+    }
+
+    fn ui_value(self) -> i32 {
+        match self {
+            Self::Default => 0,
+            Self::Reinstall => 1,
+            Self::UpdateAndCopy => 2,
+            Self::UpdateOnly => 3,
+        }
+    }
+
+    fn copies_iso(self) -> bool {
+        self != Self::UpdateOnly
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UsbAction {
     CopyExisting,
+    UpdateAndCopy,
+    UpdateOnly,
     InstallFresh,
     Reinstall,
+}
+
+impl UsbAction {
+    /// Conserva las particiones y archivos del USB.
+    fn keeps_data(self) -> bool {
+        matches!(
+            self,
+            Self::CopyExisting | Self::UpdateAndCopy | Self::UpdateOnly
+        )
+    }
+
+    fn updates_ventoy(self) -> bool {
+        matches!(self, Self::UpdateAndCopy | Self::UpdateOnly)
+    }
 }
 
 fn usb_action(
     ventoy_expected: bool,
     ventoy_found: bool,
-    force_reinstall: bool,
+    mode: PrepareMode,
 ) -> Result<UsbAction, String> {
     if ventoy_expected && !ventoy_found {
         return Err("Ventoy ya no se detecta en el USB. No se ha formateado; actualiza la lista y vuelve a seleccionarlo.".into());
@@ -2372,21 +2424,194 @@ fn usb_action(
     if !ventoy_expected && ventoy_found {
         return Err("El USB cambió desde la selección: ahora se detecta Ventoy. No se ha formateado; actualiza la lista y confirma de nuevo.".into());
     }
-    if force_reinstall {
-        if !ventoy_found {
-            return Err(
-                "No se puede reinstalar Ventoy porque ya no está presente en el USB.".into(),
-            );
+    match mode {
+        PrepareMode::Default if ventoy_found => Ok(UsbAction::CopyExisting),
+        PrepareMode::Default => Ok(UsbAction::InstallFresh),
+        PrepareMode::Reinstall if ventoy_found => Ok(UsbAction::Reinstall),
+        PrepareMode::Reinstall => {
+            Err("No se puede reinstalar Ventoy porque ya no está presente en el USB.".into())
         }
-        Ok(UsbAction::Reinstall)
-    } else if ventoy_found {
-        Ok(UsbAction::CopyExisting)
-    } else {
-        Ok(UsbAction::InstallFresh)
+        PrepareMode::UpdateAndCopy | PrepareMode::UpdateOnly if !ventoy_found => {
+            Err("No se puede actualizar Ventoy porque ya no está presente en el USB.".into())
+        }
+        PrepareMode::UpdateAndCopy => Ok(UsbAction::UpdateAndCopy),
+        PrepareMode::UpdateOnly => Ok(UsbAction::UpdateOnly),
     }
 }
 
-const WINSLIM_THEME_PATH: &str = "/ventoy/winslim-theme/theme.txt";
+/// Versión de Ventoy incluida en `vendor/ventoy-<versión>-winslim-*`.
+const BUNDLED_VENTOY_VERSION: &str = "1.1.19";
+/// Revisión de las modificaciones de WinSlim sobre esa versión: la línea
+/// `#WinSlim-Revision: N` que `ventoy-winslim/patches/grub-cfg.patch` añade
+/// a `/grub/grub.cfg` de VTOYEFI. Se incrementa cuando cambian los archivos de
+/// arranque del paquete sin cambiar la versión de Ventoy, para que la
+/// aplicación ofrezca actualizar los USB ya preparados.
+const WINSLIM_VENTOY_REVISION: u32 = 1;
+
+/// Ventoy instalado en un USB, según su `/grub/grub.cfg` de VTOYEFI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstalledVentoy {
+    version: String,
+    /// `None`: Ventoy oficial, sin las modificaciones de WinSlim.
+    winslim_revision: Option<u32>,
+}
+
+fn parse_installed_ventoy(grub_cfg: &str) -> Option<InstalledVentoy> {
+    let mut version = None;
+    let mut winslim_revision = None;
+    for line in grub_cfg.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("set VENTOY_VERSION=") {
+            version.get_or_insert_with(|| value.trim_matches('"').to_owned());
+        } else if let Some(value) = line.strip_prefix("#WinSlim-Revision:") {
+            winslim_revision = value.trim().parse().ok();
+        }
+    }
+    version
+        .filter(|version| {
+            !version.is_empty() && version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        })
+        .map(|version| InstalledVentoy {
+            version,
+            winslim_revision,
+        })
+}
+
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let numbers = |text: &str| -> Vec<u64> {
+        text.split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    let (mut a, mut b) = (numbers(a), numbers(b));
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    a.cmp(&b)
+}
+
+/// Qué se puede ofrecer para el Ventoy de un USB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VentoyUpdate {
+    /// Ya tiene esta versión con las modificaciones de WinSlim al día.
+    UpToDate,
+    /// Tiene una versión anterior, o la misma sin las modificaciones al día.
+    Available,
+    /// Tiene una versión más reciente que la incluida: no se ofrece volver atrás.
+    Newer,
+    /// No se pudo leer su versión.
+    Unknown,
+}
+
+fn ventoy_update(installed: Option<&InstalledVentoy>) -> VentoyUpdate {
+    let Some(installed) = installed else {
+        return VentoyUpdate::Unknown;
+    };
+    match compare_versions(&installed.version, BUNDLED_VENTOY_VERSION) {
+        std::cmp::Ordering::Less => VentoyUpdate::Available,
+        std::cmp::Ordering::Greater => VentoyUpdate::Newer,
+        std::cmp::Ordering::Equal
+            if installed.winslim_revision.unwrap_or(0) < WINSLIM_VENTOY_REVISION =>
+        {
+            VentoyUpdate::Available
+        }
+        std::cmp::Ordering::Equal => VentoyUpdate::UpToDate,
+    }
+}
+
+/// Texto del paso 02 para un USB con Ventoy.
+fn ventoy_status_text(installed: Option<&InstalledVentoy>) -> String {
+    let Some(found) = installed else {
+        return "Ventoy detectado (versión desconocida): puedes actualizarlo, copiar la ISO sin borrar o formatear de nuevo".into();
+    };
+    let name = if found.winslim_revision.is_some() {
+        format!("Ventoy {} WinSlim", found.version)
+    } else {
+        format!("Ventoy {}", found.version)
+    };
+    match ventoy_update(installed) {
+        VentoyUpdate::Available => format!(
+            "{name} detectado · disponible {BUNDLED_VENTOY_VERSION} WinSlim: puedes actualizarlo sin borrar tus archivos"
+        ),
+        VentoyUpdate::UpToDate => {
+            format!("{name} detectado y al día: puedes copiar la ISO sin borrar o formatear de nuevo")
+        }
+        VentoyUpdate::Newer | VentoyUpdate::Unknown => format!(
+            "{name} detectado: puedes copiar la ISO sin borrar o formatear de nuevo"
+        ),
+    }
+}
+
+/// Lee en segundo plano la versión de Ventoy del USB `number` (en Linux puede
+/// tener que montar VTOYEFI) y, si sigue seleccionado, la muestra en los pasos
+/// 02 y 03 con las opciones de actualización que correspondan.
+fn check_installed_ventoy(weak: &slint::Weak<MainWindow>, state: &Arc<Mutex<State>>, number: u32) {
+    let Some(disk) = lock_state(state)
+        .disks
+        .iter()
+        .find(|disk| disk.number == number)
+        .cloned()
+    else {
+        return;
+    };
+    let weak = weak.clone();
+    let state = state.clone();
+    thread::spawn(move || {
+        let installed = read_ventoy_grub_cfg(&disk).and_then(|text| parse_installed_ventoy(&text));
+        let update = ventoy_update(installed.as_ref());
+        log_event(format!(
+            "INFO etapa=version_ventoy disco={number} instalado={installed:?} actualizacion={update:?}"
+        ));
+        let status = ventoy_status_text(installed.as_ref());
+        if lock_state(&state).selected != Some(number) {
+            return;
+        }
+        ui(weak, move |w| {
+            if w.get_selected_disk() != number as i32 || !w.get_reuse_ventoy() {
+                return;
+            }
+            w.set_ventoy_status(status.into());
+            w.set_ventoy_can_update(matches!(
+                update,
+                VentoyUpdate::Available | VentoyUpdate::Unknown
+            ));
+            // Con una versión anterior se propone actualizar; si no se pudo leer,
+            // solo copiar.
+            w.set_ventoy_action(if update == VentoyUpdate::Available {
+                0
+            } else {
+                1
+            });
+        });
+    });
+}
+
+/// Carpeta del tema de arranque de WinSlim en la partición de datos de Ventoy.
+const WINSLIM_THEME_DIR: &str = "/ventoy/winslim-theme";
+/// Archivos del tema (`assets/ventoy-theme`, generado por
+/// `ventoy-winslim/theme/build-theme.py`); `build.rs` crea la lista.
+const WINSLIM_THEME_FILES: &[(&str, &[u8])] =
+    include!(concat!(env!("OUT_DIR"), "/ventoy_theme.rs"));
+/// Bloque `theme` de ventoy.json que acompaña a esos archivos.
+const WINSLIM_THEME_JSON: &str = include_str!("../assets/ventoy-theme/theme.json");
+/// Plugin `menu_class` de Ventoy: las ISO cuyo nombre contiene la clave usan el
+/// icono `icons/winslim.png` del tema.
+const WINSLIM_MENU_CLASS_KEY: &str = "WinSlim";
+const WINSLIM_MENU_CLASS: &str = "winslim";
+
+/// El tema configurado es el de WinSlim (de esta versión o de una anterior,
+/// que usaba `/ventoy/winslim-theme/theme.txt`) o no hay ninguno.
+fn theme_is_winslim(theme: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let ours = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(|path| path.starts_with(&format!("{WINSLIM_THEME_DIR}/")))
+    };
+    match theme.get("file") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(files)) => !files.is_empty() && files.iter().all(ours),
+        Some(file) => ours(file),
+    }
+}
 
 fn winslim_ventoy_config(existing: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
     let mut config: serde_json::Value = if let Some(bytes) = existing {
@@ -2405,13 +2630,7 @@ fn winslim_ventoy_config(existing: Option<&[u8]>) -> Result<Option<Vec<u8>>, Str
         .as_object_mut()
         .ok_or("La configuración de Ventoy debe ser un objeto JSON")?;
     if let Some(theme) = settings.get("theme") {
-        let Some(theme) = theme.as_object() else {
-            return Ok(None);
-        };
-        if theme
-            .get("file")
-            .is_some_and(|file| file.as_str() != Some(WINSLIM_THEME_PATH) && !file.is_null())
-        {
+        if !theme.as_object().is_some_and(theme_is_winslim) {
             return Ok(None);
         }
     }
@@ -2428,18 +2647,25 @@ fn winslim_ventoy_config(existing: Option<&[u8]>) -> Result<Option<Vec<u8>>, Str
     if !language_found {
         controls.push(serde_json::json!({"VTOY_MENU_LANGUAGE": "es_ES"}));
     }
-    settings.insert(
-        "theme".into(),
-        serde_json::json!({
-            "file": WINSLIM_THEME_PATH,
-            "display_mode": "GUI",
-            // Ventoy inyecta su versión en el tema; el complemento solo permite
-            // cambiar posición y color. En esta zona el fondo es negro liso.
-            "ventoy_left": "40%",
-            "ventoy_top": "88%",
-            "ventoy_color": "#000000"
-        }),
-    );
+    let theme: serde_json::Value = serde_json::from_str(WINSLIM_THEME_JSON)
+        .map_err(|error| format!("El tema de WinSlim incluido no es JSON válido: {error}"))?;
+    settings.insert("theme".into(), theme);
+    let class = serde_json::json!({"key": WINSLIM_MENU_CLASS_KEY, "class": WINSLIM_MENU_CLASS});
+    match settings
+        .entry("menu_class")
+        .or_insert_with(|| serde_json::json!([]))
+    {
+        serde_json::Value::Array(classes) => {
+            let present = classes.iter().any(|entry| {
+                entry.get("key").and_then(serde_json::Value::as_str) == Some(WINSLIM_MENU_CLASS_KEY)
+            });
+            if !present {
+                classes.push(class);
+            }
+        }
+        // Un menu_class con otro formato es del usuario: se respeta.
+        _ => {}
+    }
     serde_json::to_vec_pretty(&config)
         .map(Some)
         .map_err(|error| format!("No se pudo serializar la configuración de Ventoy: {error}"))
@@ -2460,28 +2686,17 @@ fn install_winslim_ventoy_theme(root: &Path) -> Result<bool, String> {
         return Ok(false);
     };
 
-    let theme_dir = config_dir.join("winslim-theme");
-    fs::create_dir_all(&theme_dir).map_err(|error| file_error("crear tema", &theme_dir, error))?;
-    for (name, contents) in [
-        (
-            "background.png",
-            include_bytes!("../assets/ventoy-theme/background.png").as_slice(),
-        ),
-        (
-            "icon.png",
-            include_bytes!("../assets/ventoy-theme/icon.png").as_slice(),
-        ),
-        (
-            "select_c.png",
-            include_bytes!("../assets/ventoy-theme/select_c.png").as_slice(),
-        ),
-        (
-            "theme.txt",
-            include_bytes!("../assets/ventoy-theme/theme.txt").as_slice(),
-        ),
-    ] {
-        let path = theme_dir.join(name);
+    let theme_dir = theme_dir_on_usb(root);
+    let mut written = Vec::with_capacity(WINSLIM_THEME_FILES.len());
+    for (name, contents) in WINSLIM_THEME_FILES {
+        let path = name
+            .split('/')
+            .fold(theme_dir.clone(), |path, part| path.join(part));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| file_error("crear tema", parent, error))?;
+        }
         fs::write(&path, contents).map_err(|error| file_error("guardar tema", &path, error))?;
+        written.push(path);
     }
 
     // Sustituir el JSON solo cuando todos los archivos del tema estén presentes.
@@ -2499,8 +2714,42 @@ fn install_winslim_ventoy_theme(root: &Path) -> Result<bool, String> {
     })();
     if result.is_err() {
         let _ = fs::remove_file(&pending);
+        return result.map(|_| true);
     }
-    result.map(|_| true)
+    // Con el JSON ya apuntando al tema nuevo, se borran los archivos de temas
+    // anteriores (p. ej. background.png o theme.txt de versiones previas).
+    remove_stale_theme_files(&theme_dir, &written);
+    Ok(true)
+}
+
+fn theme_dir_on_usb(root: &Path) -> PathBuf {
+    WINSLIM_THEME_DIR
+        .trim_start_matches('/')
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+/// Borra lo que haya en la carpeta del tema y no sea `keep`. Los errores se
+/// ignoran: un archivo sobrante no afecta al tema.
+fn remove_stale_theme_files(dir: &Path, keep: &[PathBuf]) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_dir {
+            remove_stale_theme_files(&path, keep);
+            // Solo se borra si quedó vacía.
+            let _ = fs::remove_dir(&path);
+        } else if !keep.contains(&path) {
+            log_event(format!(
+                "INFO etapa=configurar_ventoy tema_obsoleto_borrado={}",
+                path.display()
+            ));
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn unused_iso_path(root: &Path, name: &str) -> PathBuf {
@@ -2788,6 +3037,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
     size_initial_window(&window);
     window.set_restart_instructions(restart_instructions().into());
+    window.set_ventoy_bundled(BUNDLED_VENTOY_VERSION.into());
     // En Windows, softbuffer puede reutilizar su caché de daños aunque el área
     // cliente se haya vaciado al minimizar. Invalidar el fondo obliga a Slint
     // a pintar de nuevo toda la ventana al restaurarla o maximizarla.
@@ -2941,6 +3191,34 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     }
+    // «Ir a la BIOS» de la guía para desactivar Secure Boot. Con una operación en curso
+    // (descarga, verificación o preparación del USB) el botón está desactivado: el
+    // reinicio la cortaría a medias.
+    {
+        let weak = window.as_weak();
+        window.on_restart_to_firmware(move || {
+            if let Some(window) = weak.upgrade() {
+                if window.get_firmware_restart_pending() || window.get_busy() {
+                    return;
+                }
+                window.set_firmware_restart_pending(true);
+                window.set_firmware_restart_message("".into());
+            }
+            log_event("INFO etapa=reiniciar_bios solicitado".into());
+            let weak = weak.clone();
+            thread::spawn(move || {
+                let error = match restart_to_firmware() {
+                    Ok(()) => return,
+                    Err(error) => error,
+                };
+                log_event(format!("ERROR etapa=reiniciar_bios detalle={error}"));
+                ui(weak, move |window| {
+                    window.set_firmware_restart_pending(false);
+                    window.set_firmware_restart_message(error.into());
+                });
+            });
+        });
+    }
 
     let log_timer = Timer::default();
     {
@@ -2972,18 +3250,17 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         let running = Arc::new(AtomicBool::new(false));
         start_server_check(weak.clone(), running.clone());
-        // Cada comprobación consulta el RSS, el enlace de descarga y un espejo;
-        // con SourceForge disponible bastan diez minutos sin cargarle peticiones.
-        // Si falló (p. ej. una ISO recién subida que aún no sirve) o se está usando
-        // Internet Archive como respaldo, se repite cada dos minutos para que
-        // «Mirror 1» pase a disponible en cuanto se pueda descargar de allí.
+        // Cada comprobación consulta las releases, Internet Archive, el RSS y un
+        // espejo de SourceForge; con Internet Archive disponible bastan diez minutos
+        // sin cargar a los servidores. Si falló o se está usando SourceForge como
+        // respaldo, se repite cada dos minutos para que «Mirror 1» (Internet Archive)
+        // pase a disponible en cuanto se pueda descargar de allí.
         let mut ticks = 0u32;
         server_timer.start(TimerMode::Repeated, SERVER_RECHECK_INTERVAL, move || {
             ticks = ticks.wrapping_add(1);
             let Some(window) = weak.upgrade() else { return };
             if window.get_busy()
-                || (window.get_sourceforge_availability() == 1
-                    && ticks % SERVER_RECHECK_OK_TICKS != 0)
+                || (window.get_archive_availability() == 1 && ticks % SERVER_RECHECK_OK_TICKS != 0)
             {
                 return;
             }
@@ -3114,17 +3391,18 @@ fn main() -> Result<(), slint::PlatformError> {
             let state = state.clone();
             thread::spawn(move || {
                 let _guard = PanicGuard::new(&weak, &state, None);
-                // Primero se muestra la ISO del RSS de SourceForge y después se confirma
-                // que se puede descargar. Volver a buscar también renueva el indicador:
-                // si no, seguiría mostrando el fallo de una comprobación anterior. La
-                // confirmación se ve en el indicador del paso 01; la barra de estado
-                // sigue en «Buscando última versión disponible…» hasta el resultado.
+                // Primero se muestra la ISO del RSS de SourceForge (se lee enseguida) y
+                // después se comprueban los dos servidores. Volver a buscar también
+                // renueva los indicadores: si no, seguirían mostrando el fallo de una
+                // comprobación anterior. La confirmación se ve en el paso 01; la barra
+                // de estado sigue en «Buscando última versión disponible…» hasta el
+                // resultado.
                 let listed = fetch_latest();
                 let downloaded = match &listed {
                     Ok(iso) => show_found_iso(&weak, &state, iso),
                     Err(error) => {
-                        // Sin ISO en SourceForge se busca en Internet Archive: los
-                        // indicadores quedan en «Conectando…» hasta saberlo.
+                        // Sin ISO en el RSS queda Internet Archive: los indicadores
+                        // quedan en «Conectando…» hasta saberlo.
                         log_event(format!("WARNING etapa=consultar_iso detalle={error}"));
                         ui(weak.clone(), |w| Availability::CHECKING.show(&w));
                         false
@@ -3133,22 +3411,23 @@ fn main() -> Result<(), slint::PlatformError> {
                 let (check, availability) = check_servers(|| check_direct_download(&listed));
                 ui(weak.clone(), move |w| availability.show(&w));
                 let result = match check.found {
-                    // Respaldo de Internet Archive: puede ser otra ISO que la del RSS (o
-                    // la única encontrada), así que se muestra la que se va a descargar.
-                    Ok(DirectIso {
-                        iso,
-                        source: DirectSource::InternetArchive,
-                    }) => Ok(if show_remote_iso(&weak, &state, &iso, false) {
-                        format!("{ISO_ALREADY_DOWNLOADED_MESSAGE} {}", next_step(&state))
-                    } else {
-                        ARCHIVE_FALLBACK_MESSAGE.into()
-                    }),
+                    // Se muestra la ISO que se va a descargar: la de Internet Archive
+                    // puede ser otra que la del RSS (o la única encontrada), y guardarla
+                    // conserva su enlace comprobado para «Descarga directa de la ISO».
+                    Ok(DirectIso { iso, source }) => {
+                        Ok(if show_remote_iso(&weak, &state, &iso, false) {
+                            format!("{ISO_ALREADY_DOWNLOADED_MESSAGE} {}", next_step(&state))
+                        } else if source == DirectSource::SourceForge {
+                            SOURCEFORGE_FALLBACK_MESSAGE.into()
+                        } else {
+                            "ISO más reciente encontrada".into()
+                        })
+                    }
                     // Ya descargada: el siguiente paso no depende de los servidores.
-                    _ if downloaded => Ok(format!(
+                    Err(_) if downloaded => Ok(format!(
                         "{ISO_ALREADY_DOWNLOADED_MESSAGE} {}",
                         next_step(&state)
                     )),
-                    Ok(_) => Ok("ISO más reciente encontrada".into()),
                     Err(_) if availability.alternative == 1 => {
                         Ok(DIRECT_UNAVAILABLE_MESSAGE.into())
                     }
@@ -3177,8 +3456,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let download_state = download_state.clone();
             thread::spawn(move || {
                 let _guard = PanicGuard::new(&weak, &state, Some(&download_state));
-                // Misma elección que «Buscar»: la ISO de SourceForge o, si SourceForge
-                // no la ofrece, la de Internet Archive.
+                // Misma elección que «Buscar»: la ISO de Internet Archive o, si Internet
+                // Archive no la ofrece, la de SourceForge.
                 let listed = fetch_latest();
                 let check = check_direct_download(&listed);
                 let (sourceforge, archive) = check.ui_values();
@@ -3531,16 +3810,22 @@ fn main() -> Result<(), slint::PlatformError> {
                 w.set_selected_disk(number);
                 w.set_reuse_ventoy(reuse);
                 w.set_preparation_complete(false);
+                w.set_ventoy_can_update(false);
+                w.set_ventoy_status("Comprobando la versión de Ventoy del USB…".into());
+            }
+            if reuse {
+                check_installed_ventoy(&weak, &state, number as u32);
             }
         });
     }
     {
         let weak = window.as_weak();
         let state = state.clone();
-        window.on_request_prepare(move |force_reinstall| {
+        window.on_request_prepare(move |mode| {
             let Some(window) = weak.upgrade() else { return };
+            let mode = PrepareMode::from_ui(mode);
             let mut state = lock_state(&state);
-            if state.iso.is_none() || state.local_iso.is_none() {
+            if mode.copies_iso() && (state.iso.is_none() || state.local_iso.is_none()) {
                 show_status(
                     &window,
                     "Descarga o carga una ISO antes de preparar el USB".into(),
@@ -3558,7 +3843,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 }
             };
-            if force_reinstall && !reuse {
+            if mode != PrepareMode::Default && !reuse {
                 show_status(
                     &window,
                     "No se detecta Ventoy en esta unidad. Actualiza la lista antes de prepararla."
@@ -3568,7 +3853,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             window.set_selected_disk(number as i32);
             window.set_reuse_ventoy(reuse);
-            window.set_confirm_reinstall(force_reinstall);
+            window.set_confirm_mode(mode.ui_value());
             window.set_confirm_disk(disk_label(disk).into());
             state.confirming = Some(number);
             window.set_confirm_visible(true);
@@ -3598,7 +3883,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let gpt = window.get_gpt();
             let ntfs = window.get_ntfs();
             let reuse_expected = window.get_reuse_ventoy();
-            let force_reinstall = window.get_confirm_reinstall();
+            let mode = PrepareMode::from_ui(window.get_confirm_mode());
             let snapshot = {
                 let state = lock_state(&state);
                 // Se prepara exactamente el disco que mostraba la confirmación.
@@ -3611,7 +3896,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         .ok_or("El USB confirmado ya no está en la lista. Actualízala y vuelve a elegirlo."),
                     _ => Err("La selección del USB cambió después de la confirmación. No se ha modificado ninguna unidad; vuelve a pulsar Preparar."),
                 };
-                (disk, state.iso.clone(), state.local_iso.clone())
+                let iso = match (state.iso.clone(), state.local_iso.clone()) {
+                    (Some(iso), Some(path)) if mode.copies_iso() => Some((iso, path)),
+                    _ => None,
+                };
+                (disk, iso)
             };
             let weak = weak.clone();
             let state = state.clone();
@@ -3619,24 +3908,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 let _guard = PanicGuard::new(&weak, &state, None);
                 // ISO en línea descargada (solo esas tienen MD5) que se va a copiar.
                 let downloaded = match &snapshot {
-                    (_, Some(iso), Some(path)) if iso.md5.is_some() => {
+                    (_, Some((iso, path))) if iso.md5.is_some() => {
                         Some((iso.clone(), path.clone()))
                     }
                     _ => None,
                 };
                 let result = match snapshot {
-                    (Err(error), _, _) => Err(error.to_owned()),
-                    (Ok(disk), Some(iso), Some(path)) => prepare(
+                    (Err(error), _) => Err(error.to_owned()),
+                    (Ok(_), None) if mode.copies_iso() => {
+                        Err("Descarga o carga una ISO y selecciona un USB".into())
+                    }
+                    (Ok(disk), iso) => prepare(
                         disk,
                         iso,
-                        path,
                         gpt,
                         ntfs,
                         reuse_expected,
-                        force_reinstall,
+                        mode,
                         weak.clone(),
                     ),
-                    _ => Err("Descarga o carga una ISO y selecciona un USB".into()),
                 };
                 // La preparación verifica la ISO antes de tocar el USB: el paso 01 refleja
                 // ese resultado, y si estaba dañada (y se eliminó) vuelve a ofrecer la descarga.
@@ -3687,6 +3977,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             window.set_success_backdrop(backdrop);
                         }
                         window.set_success_detail(detail.into());
+                        window.set_success_update_only(!mode.copies_iso());
                         window.set_restart_message("".into());
                         window.set_restart_pending(false);
                         window.set_preparation_complete(true);
@@ -3914,8 +4205,9 @@ mod tests {
         ));
     }
 
-    /// Cada servidor se indica por separado: «Mirror 2» solo está disponible si
-    /// Internet Archive sirve la misma ISO que se ofrece.
+    /// Cada servidor se indica por separado: Internet Archive («Mirror 1») es el
+    /// principal y «Mirror 2» (SourceForge) solo está disponible si sirve la misma ISO
+    /// que se ofrece.
     #[test]
     fn each_mirror_reports_whether_it_serves_the_offered_iso() {
         let listed = Iso {
@@ -3940,28 +4232,11 @@ mod tests {
         };
         let failed = || Err::<Iso, String>("no disponible".into());
 
-        // Los dos sirven la ISO del RSS: se ofrece la de SourceForge con el enlace de
-        // Internet Archive en reserva.
+        // Los dos sirven la ISO del RSS: se ofrece la de Internet Archive con los datos
+        // y el enlace del RSS, para que SourceForge quede en reserva.
         let both = direct_check_result(Some(&listed), Ok(listed.clone()), Ok(archived.clone()));
         assert_eq!(both.ui_values(), (1, 1));
         let found = both.found.unwrap();
-        assert_eq!(found.source, DirectSource::SourceForge);
-        assert_eq!(found.iso.url, listed.url);
-        assert_eq!(found.iso.archive_url.as_deref(), Some(archive_link));
-
-        // Internet Archive publica otra ISO: no sirve la que se ofrece.
-        let other = direct_check_result(Some(&listed), Ok(listed.clone()), Ok(older.clone()));
-        assert_eq!(other.ui_values(), (1, -1));
-        assert_eq!(other.found.unwrap().iso, listed);
-
-        let sourceforge_only = direct_check_result(Some(&listed), Ok(listed.clone()), failed());
-        assert_eq!(sourceforge_only.ui_values(), (1, -1));
-
-        // SourceForge no la sirve: la misma ISO llega desde Internet Archive, con los
-        // datos del RSS.
-        let archive_only = direct_check_result(Some(&listed), failed(), Ok(archived.clone()));
-        assert_eq!(archive_only.ui_values(), (-1, 1));
-        let found = archive_only.found.unwrap();
         assert_eq!(found.source, DirectSource::InternetArchive);
         assert_eq!(
             found.iso,
@@ -3971,10 +4246,28 @@ mod tests {
             }
         );
 
-        // Sin ISO en SourceForge se ofrece la de Internet Archive, aunque sea otra.
-        let archive_fallback = direct_check_result(None, failed(), Ok(older.clone()));
-        assert_eq!(archive_fallback.ui_values(), (-1, 1));
-        assert_eq!(archive_fallback.found.unwrap().iso, older);
+        // SourceForge publica otra ISO: se ofrece la de Internet Archive y SourceForge no
+        // sirve la que se ofrece.
+        let other = direct_check_result(Some(&listed), Ok(listed.clone()), Ok(older.clone()));
+        assert_eq!(other.ui_values(), (-1, 1));
+        let found = other.found.unwrap();
+        assert_eq!(found.source, DirectSource::InternetArchive);
+        assert_eq!(found.iso, older);
+
+        // SourceForge no la sirve (o la ISO no está en su RSS): Internet Archive basta.
+        let archive_only = direct_check_result(Some(&listed), failed(), Ok(archived.clone()));
+        assert_eq!(archive_only.ui_values(), (-1, 1));
+        assert_eq!(archive_only.found.unwrap().iso.url, listed.url);
+        let archive_unlisted = direct_check_result(None, failed(), Ok(older.clone()));
+        assert_eq!(archive_unlisted.ui_values(), (-1, 1));
+        assert_eq!(archive_unlisted.found.unwrap().iso, older);
+
+        // Internet Archive no la sirve: respaldo de SourceForge con la ISO del RSS.
+        let sourceforge_fallback = direct_check_result(Some(&listed), Ok(listed.clone()), failed());
+        assert_eq!(sourceforge_fallback.ui_values(), (1, -1));
+        let found = sourceforge_fallback.found.unwrap();
+        assert_eq!(found.source, DirectSource::SourceForge);
+        assert_eq!(found.iso, listed);
 
         let none = direct_check_result(Some(&listed), failed(), failed());
         assert_eq!(none.ui_values(), (-1, -1));
@@ -3990,7 +4283,7 @@ mod tests {
         println!("RSS: {:?}", listed.as_ref().map(|iso| &iso.name));
         let check = check_direct_download(&listed);
         println!("Descarga directa: {:?}", check.found);
-        println!("Internet Archive sirve esa ISO: {}", check.archive);
+        println!("SourceForge sirve esa ISO: {}", check.sourceforge);
         println!(
             "Descarga alternativa: {:?}",
             fetch_available_alternative_link()
@@ -4234,29 +4527,95 @@ mod tests {
 
     #[test]
     fn usb_action_requires_explicit_reinstall_and_matching_ventoy_state() {
+        use PrepareMode::*;
         assert_eq!(
-            usb_action(true, true, false).unwrap(),
+            usb_action(true, true, Default).unwrap(),
             UsbAction::CopyExisting
         );
-        assert_eq!(usb_action(true, true, true).unwrap(), UsbAction::Reinstall);
         assert_eq!(
-            usb_action(false, false, false).unwrap(),
+            usb_action(true, true, Reinstall).unwrap(),
+            UsbAction::Reinstall
+        );
+        assert_eq!(
+            usb_action(false, false, Default).unwrap(),
             UsbAction::InstallFresh
         );
-        assert!(usb_action(true, false, false).is_err());
-        assert!(usb_action(false, true, false).is_err());
-        assert!(usb_action(false, false, true).is_err());
+        assert_eq!(
+            usb_action(true, true, UpdateAndCopy).unwrap(),
+            UsbAction::UpdateAndCopy
+        );
+        assert_eq!(
+            usb_action(true, true, UpdateOnly).unwrap(),
+            UsbAction::UpdateOnly
+        );
+        assert!(usb_action(true, false, Default).is_err());
+        assert!(usb_action(false, true, Default).is_err());
+        for mode in [Reinstall, UpdateAndCopy, UpdateOnly] {
+            assert!(usb_action(false, false, mode).is_err());
+        }
+        assert!(UsbAction::UpdateAndCopy.keeps_data() && UsbAction::UpdateOnly.keeps_data());
+        assert!(!UsbAction::Reinstall.keeps_data() && !UsbAction::InstallFresh.keeps_data());
+        for mode in [Default, Reinstall, UpdateAndCopy, UpdateOnly] {
+            assert_eq!(PrepareMode::from_ui(mode.ui_value()), mode);
+        }
+        assert!(!UpdateOnly.copies_iso() && UpdateAndCopy.copies_iso());
+    }
+
+    #[test]
+    fn installed_ventoy_version_decides_the_update_offer() {
+        let official = "set VENTOY_VERSION=\"1.1.17\"\nexport VENTOY_VERSION\n";
+        let found = parse_installed_ventoy(official).unwrap();
+        assert_eq!(found.version, "1.1.17");
+        assert_eq!(found.winslim_revision, None);
+        assert_eq!(ventoy_update(Some(&found)), VentoyUpdate::Available);
+
+        let same_official = format!("set VENTOY_VERSION=\"{BUNDLED_VENTOY_VERSION}\"\n");
+        let found = parse_installed_ventoy(&same_official).unwrap();
+        assert_eq!(ventoy_update(Some(&found)), VentoyUpdate::Available);
+
+        let current = format!(
+            "set VENTOY_VERSION=\"{BUNDLED_VENTOY_VERSION}\"\n#WinSlim-Revision: {WINSLIM_VENTOY_REVISION}\n"
+        );
+        let found = parse_installed_ventoy(&current).unwrap();
+        assert_eq!(found.winslim_revision, Some(WINSLIM_VENTOY_REVISION));
+        assert_eq!(ventoy_update(Some(&found)), VentoyUpdate::UpToDate);
+        assert!(ventoy_status_text(Some(&found)).contains("WinSlim"));
+
+        let newer = parse_installed_ventoy("set VENTOY_VERSION=\"9.0\"\n").unwrap();
+        assert_eq!(ventoy_update(Some(&newer)), VentoyUpdate::Newer);
+        assert_eq!(ventoy_update(None), VentoyUpdate::Unknown);
+        assert!(parse_installed_ventoy("set VENTOY_VERSION=\"\"\n").is_none());
+        assert!(parse_installed_ventoy("menuentry x {}\n").is_none());
+        assert_eq!(
+            compare_versions("1.1.9", "1.1.19"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(compare_versions("1.1", "1.1.0"), std::cmp::Ordering::Equal);
+    }
+
+    /// Bloque `theme` incluido (theme.json), tal como debe quedar en ventoy.json.
+    fn bundled_theme() -> serde_json::Value {
+        serde_json::from_str(WINSLIM_THEME_JSON).unwrap()
     }
 
     #[test]
     fn new_ventoy_config_uses_winslim_graphical_theme() {
         let bytes = winslim_ventoy_config(None).unwrap().unwrap();
         let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(config["theme"]["file"], WINSLIM_THEME_PATH);
+        assert_eq!(config["theme"], bundled_theme());
         assert_eq!(config["theme"]["display_mode"], "GUI");
-        assert_eq!(config["theme"]["ventoy_left"], "40%");
-        assert_eq!(config["theme"]["ventoy_top"], "88%");
-        assert_eq!(config["theme"]["ventoy_color"], "#000000");
+        let files = config["theme"]["file"].as_array().unwrap();
+        assert!(!files.is_empty());
+        for file in files {
+            let name = file
+                .as_str()
+                .unwrap()
+                .strip_prefix(&format!("{WINSLIM_THEME_DIR}/"))
+                .unwrap();
+            assert!(WINSLIM_THEME_FILES.iter().any(|(path, _)| *path == name));
+        }
+        assert_eq!(config["menu_class"][0]["key"], WINSLIM_MENU_CLASS_KEY);
+        assert_eq!(config["menu_class"][0]["class"], WINSLIM_MENU_CLASS);
         assert_eq!(config["control"][0]["VTOY_DEFAULT_MENU_MODE"], "0");
         assert!(config["control"]
             .as_array()
@@ -4267,7 +4626,7 @@ mod tests {
 
     #[test]
     fn ventoy_config_preserves_other_settings_and_existing_custom_theme() {
-        let managed = br#"{"control":[{"VTOY_DEFAULT_MENU_MODE":"1"}],"menu_alias":[{"image":"/example.iso","alias":"Example"}],"theme":{"display_mode":"CLI"}}"#;
+        let managed = br#"{"control":[{"VTOY_DEFAULT_MENU_MODE":"1"}],"menu_alias":[{"image":"/example.iso","alias":"Example"}],"menu_class":[{"key":"Ubuntu","class":"ubuntu"}],"theme":{"display_mode":"CLI"}}"#;
         let bytes = winslim_ventoy_config(Some(managed)).unwrap().unwrap();
         let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(config["control"][0]["VTOY_DEFAULT_MENU_MODE"], "1");
@@ -4277,7 +4636,19 @@ mod tests {
             .iter()
             .any(|item| item["VTOY_MENU_LANGUAGE"] == "es_ES"));
         assert_eq!(config["menu_alias"][0]["alias"], "Example");
-        assert_eq!(config["theme"]["file"], WINSLIM_THEME_PATH);
+        assert_eq!(config["theme"], bundled_theme());
+        assert_eq!(config["menu_class"][0]["key"], "Ubuntu");
+        assert_eq!(config["menu_class"][1]["key"], WINSLIM_MENU_CLASS_KEY);
+
+        // Repetirlo no duplica la clase ni cambia nada.
+        let again = winslim_ventoy_config(Some(&bytes)).unwrap().unwrap();
+        assert_eq!(again, bytes);
+
+        // El tema de versiones anteriores (un solo theme.txt) se sustituye.
+        let legacy = br#"{"theme":{"file":"/ventoy/winslim-theme/theme.txt","ventoy_left":"40%"}}"#;
+        let bytes = winslim_ventoy_config(Some(legacy)).unwrap().unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(config["theme"], bundled_theme());
 
         let explicit_language = br#"{"control":[{"VTOY_MENU_LANGUAGE":"en_US"}]}"#;
         let bytes = winslim_ventoy_config(Some(explicit_language))
@@ -4289,10 +4660,12 @@ mod tests {
 
         let custom = br#"{"theme":{"file":"/ventoy/my-theme/theme.txt","display_mode":"GUI"}}"#;
         assert!(winslim_ventoy_config(Some(custom)).unwrap().is_none());
+        let mixed = br#"{"theme":{"file":["/ventoy/winslim-theme/l/a.txt","/ventoy/mine/b.txt"]}}"#;
+        assert!(winslim_ventoy_config(Some(mixed)).unwrap().is_none());
     }
 
     #[test]
-    fn ventoy_theme_installs_sized_icon_and_boot_files() {
+    fn ventoy_theme_installs_every_file_and_removes_old_ones() {
         let root = std::env::temp_dir().join(format!(
             "winslim-ventoy-theme-test-{}-{}",
             std::process::id(),
@@ -4301,25 +4674,33 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        fs::create_dir(&root).unwrap();
-        assert!(install_winslim_ventoy_theme(&root).unwrap());
         let theme = root.join("ventoy").join("winslim-theme");
-        assert_eq!(
-            fs::read(theme.join("icon.png")).unwrap(),
-            include_bytes!("../assets/ventoy-theme/icon.png")
-        );
-        let icon = image::load_from_memory(&fs::read(theme.join("icon.png")).unwrap()).unwrap();
-        assert_eq!((icon.width(), icon.height()), (50, 50));
-        assert!(fs::read_to_string(theme.join("theme.txt"))
-            .unwrap()
-            .contains("file = \"icon.png\""));
-        assert!(fs::read_to_string(theme.join("theme.txt"))
-            .unwrap()
-            .contains("[Enter] Entrar"));
+        // Tema de una versión anterior.
+        fs::create_dir_all(&theme).unwrap();
+        fs::write(theme.join("theme.txt"), b"antiguo").unwrap();
+        fs::write(theme.join("select_c.png"), b"antiguo").unwrap();
+        fs::write(
+            root.join("ventoy").join("ventoy.json"),
+            br#"{"theme":{"file":"/ventoy/winslim-theme/theme.txt"}}"#,
+        )
+        .unwrap();
+
+        assert!(install_winslim_ventoy_theme(&root).unwrap());
+        for (name, contents) in WINSLIM_THEME_FILES {
+            let path = name
+                .split('/')
+                .fold(theme.clone(), |path, part| path.join(part));
+            assert_eq!(&fs::read(&path).unwrap(), contents, "{name}");
+        }
+        assert!(!theme.join("theme.txt").exists());
+        assert!(!theme.join("select_c.png").exists());
+        assert!(WINSLIM_THEME_FILES
+            .iter()
+            .any(|(name, _)| *name == format!("l/icons/{WINSLIM_MENU_CLASS}.png")));
         let config: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("ventoy").join("ventoy.json")).unwrap())
                 .unwrap();
-        assert_eq!(config["theme"]["file"], WINSLIM_THEME_PATH);
+        assert_eq!(config["theme"], bundled_theme());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4909,6 +5290,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
     fn bundled_ventoy_archive_is_valid() {
         let exe = ventoy_exe().unwrap();
         assert!(exe.exists());

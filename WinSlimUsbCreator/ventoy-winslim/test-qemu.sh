@@ -68,23 +68,21 @@ prepare() {
 
     if [ "$theme" = 1 ]; then
         mkdir -p "$work/mnt/ventoy/winslim-theme"
-        cp "$project"/assets/ventoy-theme/* "$work/mnt/ventoy/winslim-theme/"
-        # El mismo ventoy.json que escribe la aplicacion (main.rs).
-        cat > "$work/mnt/ventoy/ventoy.json" <<'EOF'
-{
-  "control": [
-    {"VTOY_DEFAULT_MENU_MODE": "0"},
-    {"VTOY_FILT_DOT_UNDERSCORE_FILE": "1"},
-    {"VTOY_MENU_LANGUAGE": "es_ES"}
-  ],
-  "theme": {
-    "file": "/ventoy/winslim-theme/theme.txt",
-    "display_mode": "GUI",
-    "ventoy_left": "40%",
-    "ventoy_top": "88%",
-    "ventoy_color": "#000000"
-  }
-}
+        cp -r "$project"/assets/ventoy-theme/. "$work/mnt/ventoy/winslim-theme/"
+        # El mismo ventoy.json que escribe la aplicacion (main.rs): el bloque
+        # "theme" sale de theme.json, generado junto al tema.
+        python3 - "$project/assets/ventoy-theme/theme.json" > "$work/mnt/ventoy/ventoy.json" <<'EOF'
+import json, sys
+theme = json.load(open(sys.argv[1], encoding="utf-8"))
+print(json.dumps({
+    "control": [
+        {"VTOY_DEFAULT_MENU_MODE": "0"},
+        {"VTOY_FILT_DOT_UNDERSCORE_FILE": "1"},
+        {"VTOY_MENU_LANGUAGE": "es_ES"},
+    ],
+    "theme": theme,
+    "menu_class": [{"key": "WinSlim", "class": "winslim"}],
+}, indent=2, ensure_ascii=False))
 EOF
     fi
     sync

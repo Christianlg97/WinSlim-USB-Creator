@@ -2,7 +2,7 @@
 *.iso
 
 # Copia local del codigo fuente de Ventoy. La compilacion utiliza el ZIP en
-# WinSlimUsbCreator/vendor/ventoy-1.1.17-windows.zip.
+# paquete WinSlimUsbCreator/vendor/ventoy-1.1.19-winslim-windows.zip.
 /Codigo fuente Ventoy/
 
 # Fuente de AB Download Manager usada solo como referencia para el descargador.

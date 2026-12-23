@@ -9,6 +9,7 @@ Uso: qmp.py SOCKET ORDEN [ORDEN ...]   (las ordenes se ejecutan en secuencia)
   down|up|click BOTON    left o right
   wheel up|down [N]      N muescas de rueda (1 por defecto)
   key TECLA              tecla QEMU (ret, esc, down, up, f1, ...)
+  type TEXTO             escribe el texto (teclado US; "\n" no se interpreta)
   sleep SEGUNDOS
   reset                  reinicia la maquina virtual
 
@@ -54,6 +55,27 @@ class Qmp:
 
 def button(qmp, name, down):
     qmp.send({"type": "btn", "data": {"down": down, "button": name}})
+
+
+# Caracteres de `type` que no son su propio qcode (teclado US).
+CHARS = {
+    " ": ("spc",), "\n": ("ret",), "-": ("minus",), "_": ("minus", "shift"),
+    "=": ("equal",), ".": ("dot",), ",": ("comma",), "/": ("slash",),
+    "$": ("4", "shift"), "(": ("9", "shift"), ")": ("0", "shift"),
+    ":": ("semicolon", "shift"), ";": ("semicolon",), "\"": ("apostrophe", "shift"),
+    "*": ("8", "shift"), "|": ("backslash", "shift"), ">": ("dot", "shift"),
+}
+
+
+def press(qmp, name, modifier=None):
+    """Pulsa una tecla QEMU (qcode), con un modificador opcional."""
+    keys = [name] if modifier is None else [modifier, name]
+    for key in keys:
+        qmp.send({"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": key}}})
+    time.sleep(0.04)
+    for key in reversed(keys):
+        qmp.send({"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": key}}})
+    time.sleep(0.02)
 
 
 def run(qmp, args):
@@ -105,11 +127,15 @@ def run(qmp, args):
                 button(qmp, name, False)
                 time.sleep(0.05)
         elif op == "key":
-            key = {"type": "qcode", "data": args[i]}
+            press(qmp, args[i])
             i += 1
-            qmp.send({"type": "key", "data": {"down": True, "key": key}})
-            time.sleep(0.05)
-            qmp.send({"type": "key", "data": {"down": False, "key": key}})
+        elif op == "type":
+            for char in args[i]:
+                if char.isupper():
+                    press(qmp, char.lower(), "shift")
+                else:
+                    press(qmp, *CHARS.get(char, (char,)))
+            i += 1
         elif op == "sleep":
             time.sleep(float(args[i]))
             i += 1

@@ -1,0 +1,68 @@
+# WinSlim USB Creator: tema de Ventoy. Generado por
+# ventoy-winslim/theme/build-theme.py; no editar a mano.
+title-text: ""
+desktop-image: "background.png"
+desktop-image-scale-method: "stretch"
+desktop-color: "#0f0f0f"
+message-font: "WinSlim Regular Regular 12"
+message-color: "#f2f2f2"
+message-bg-color: "#161616"
+terminal-box: "terminal_*.png"
+terminal-font: "Unifont Regular 16"
+terminal-left: "50%-396"
+terminal-top: "76"
+terminal-width: "792"
+terminal-height: "100%-168"
+terminal-border: "0"
+
++ image { id = "vtoy_hotkey_f1" left = 50%+218 top = 100%-52 width = 78 height = 30 file = "hotkey_f1.png" hover_file = "hotkey_f1_hover.png" }
++ image { id = "vtoy_hotkey_l" left = 50%+130 top = 100%-52 width = 81 height = 30 file = "hotkey_l.png" hover_file = "hotkey_l_hover.png" }
++ image { id = "vtoy_hotkey_f3" left = 50%+50 top = 100%-52 width = 73 height = 30 file = "hotkey_f3.png" hover_file = "hotkey_f3_hover.png" }
++ image { id = "vtoy_hotkey_f2" left = 50%-47 top = 100%-52 width = 90 height = 30 file = "hotkey_f2.png" hover_file = "hotkey_f2_hover.png" }
++ image { id = "vtoy_hotkey_f5" left = 50%-169 top = 100%-52 width = 115 height = 30 file = "hotkey_f5.png" hover_file = "hotkey_f5_hover.png" }
++ image { id = "vtoy_hotkey_f4" left = 50%-296 top = 100%-52 width = 120 height = 30 file = "hotkey_f4.png" hover_file = "hotkey_f4_hover.png" }
++ label { id = "__timeout__" left = 50%+180 top = 100%-85 width = 216 height = 16 color = "#f2c14e" font = "WinSlim Regular Regular 12" align = "right" text = "Arranque automático en %d s" }
++ label { id = "VTOY_MENU_TIP_2" left = 50%-390 top = 100%-69 width = 562 height = 16 color = "#9a9a9a" font = "WinSlim Regular Regular 12" align = "left" text = " " }
++ label { id = "VTOY_MENU_TIP_1" left = 50%-390 top = 100%-85 width = 562 height = 16 color = "#c8c8c8" font = "WinSlim Regular Regular 12" align = "left" text = " " }
++ hbox { left = 50%+43 top = 98 width = 331 height = 16
+    + label { text = "@VTOY_MEM_DISK@" color = "#f2c14e" font = "WinSlim SemiBold Regular 12" }
+    + label { text = "@VTOY_ISO_RAW@" color = "#f2c14e" font = "WinSlim SemiBold Regular 12" }
+    + label { text = "@VTOY_GRUB2_MODE@" color = "#f2c14e" font = "WinSlim SemiBold Regular 12" }
+    + label { text = "@VTOY_WIMBOOT_MODE@" color = "#f2c14e" font = "WinSlim SemiBold Regular 12" }
+    + label { text = "@VTOY_ISO_UEFI_DRV@" color = "#f2c14e" font = "WinSlim SemiBold Regular 12" }
+}
++ image { left = 50%-374 top = 90 width = 379 height = 39 file = "title.png" }
++ boot_menu {
+    left = 50%-396
+    top = 76
+    width = 792
+    height = 100%-168
+    menu_pixmap_style = "card_*.png"
+    item_pixmap_style = "item_*.png"
+    selected_item_pixmap_style = "select_*.png"
+    item_font = "WinSlim Medium Regular 14"
+    selected_item_font = "WinSlim Medium Regular 14"
+    item_color = "#dadada"
+    selected_item_color = "#111111"
+    icon_width = 22
+    icon_height = 22
+    item_icon_space = 9
+    item_height = 24
+    item_padding = 0
+    item_spacing = 18
+    scrollbar = true
+    scrollbar_width = 4
+    scrollbar_frame = "track_*.png"
+    scrollbar_thumb = "thumb_*.png"
+    scrollbar_slice = "center"
+    scrollbar_left_pad = 7
+    scrollbar_right_pad = 0
+    scrollbar_top_pad = 0
+    scrollbar_bottom_pad = 0
+    scrollbar_thumb_overlay = true
+}
++ image { id = "vtoy_power_fwsetup" left = 100%-288 top = 13 width = 98 height = 26 file = "power_fwsetup.png" hover_file = "power_fwsetup_hover.png" }
++ image { id = "vtoy_power_reboot" left = 100%-183 top = 13 width = 85 height = 26 file = "power_reboot.png" hover_file = "power_reboot_hover.png" }
++ image { id = "vtoy_power_halt" left = 100%-91 top = 13 width = 78 height = 26 file = "power_halt.png" hover_file = "power_halt_hover.png" }
++ image { left = 50%-293 top = 12 width = 587 height = 28 file = "brand.png" }
++ image { left = 0 top = 0 width = 100% height = 52 file = "header.png" }

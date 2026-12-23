@@ -61,7 +61,7 @@ flowchart TD
     subgraph CLOUD["2. Red de Distribución (SourceForge, Internet Archive y Google Drive)"]
         FRS["SourceForge Storage Server\nfrs.sourceforge.net\n/home/frs/project/winslim11-isos/"]
         MIRRORS["Servidor de descarga\ndownloads.sourceforge.net\n→ master.dl.sourceforge.net"]
-        IA["Internet Archive\n(respaldo de SourceForge; enlace\nen la release IArchive de GitHub)"]
+        IA["Internet Archive\n(servidor principal; enlace en la\nrelease IArchive de GitHub)"]
         ALT["Descarga alternativa\nGoogle Drive (enlace en la release\nGdrive de GitHub)"]
         
         CYG -- "Rsync over SSH\n(-vhtP --partial-dir)" --> FRS
@@ -70,12 +70,12 @@ flowchart TD
     end
 
     subgraph APP["3. WinSlim USB Creator (Rust + Slint)"]
-        CLIENT["WinSlim USB Creator\n(descarga por tramos + Ventoy 1.1.17)"]
+        CLIENT["WinSlim USB Creator\n(descarga por tramos + Ventoy 1.1.19 WinSlim)"]
         GRUB["Tema GRUB WinSlim\n+ ventoy.json"]
         TARGET_USB["Unidad Pendrive USB\n[VTOYEFI] + [Partición Datos NTFS/exFAT]"]
         
-        MIRRORS -- "Tramos HTTP en paralelo\n(verificación MD5)" --> CLIENT
-        IA -. "Tramos HTTP en paralelo\n(si SourceForge no la ofrece)" .-> CLIENT
+        IA -- "Tramos HTTP en paralelo\n(verificación MD5)" --> CLIENT
+        MIRRORS -. "Tramos HTTP en paralelo\n(si Internet Archive no la ofrece)" .-> CLIENT
         ALT -. "Tramos HTTP en paralelo\n(si está disponible)" .-> CLIENT
         CLIENT --> GRUB
         GRUB --> TARGET_USB
@@ -184,7 +184,7 @@ Mirror gratuito para cuando SourceForge no está disponible o como fuente altern
 * **Reanudación:** cada parte confirmada se apunta en `%LOCALAPPDATA%\WinSlim\IA_Uploads\<identificador>.json`. Si la subida se corta, al volver a ejecutar el script continúa sin repetir las partes ya enviadas.
 * **Verificación:** al terminar, espera a que Internet Archive publique el MD5 del archivo y lo compara con el de la ISO local.
 * **Resultado:** `https://archive.org/download/<identificador>/<ISO>`. Si Internet Archive aún no la ha procesado, el enlace puede responder 404 un rato; el estado se ve en `https://archive.org/history/<identificador>`.
-* **Uso en la aplicación:** poner ese enlace como **único** enlace `https://` en la release [`IArchive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/IArchive) del repositorio `WinSlim_Mirroring` (Google Drive sigue en su propia release, [`Gdrive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/Gdrive)). WinSlim USB Creator usa Internet Archive como **respaldo de SourceForge en la descarga directa**: si el RSS de SourceForge no lista ninguna ISO o SourceForge no la sirve, ofrece la ISO de la release `IArchive`, con el tamaño y el MD5 que publica Internet Archive para ese archivo. Si es la misma ISO que lista SourceForge (mismo nombre, tamaño y MD5), también la tiene en reserva por si SourceForge deja de responder durante la descarga.
+* **Uso en la aplicación:** poner ese enlace como **único** enlace `https://` en la release [`IArchive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/IArchive) del repositorio `WinSlim_Mirroring` (Google Drive sigue en su propia release, [`Gdrive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/Gdrive)). WinSlim USB Creator usa Internet Archive como **servidor principal de la descarga directa** («Mirror 1»), porque es más rápido y se cae menos que SourceForge: ofrece la ISO de la release `IArchive`, con el tamaño y el MD5 que publica Internet Archive para ese archivo, y solo si Internet Archive no la sirve recurre a SourceForge («Mirror 2»). Si SourceForge lista la misma ISO (mismo nombre, tamaño y MD5), la tiene en reserva por si Internet Archive deja de responder durante la descarga. Por eso la release `IArchive` debe apuntar siempre a la última ISO: si publica otra distinta de la del RSS de SourceForge, la aplicación ofrece la de Internet Archive.
 
 ---
 
@@ -231,39 +231,47 @@ Los enlaces que publica este repositorio los consume [**WinSlim USB Creator**](W
 ### Qué hace la aplicación
 
 1. **Obtener la ISO (paso 01):**
-   - Consulta el RSS de SourceForge y elige la ISO `WinSlim*.iso` de la raíz del proyecto con la fecha de publicación más reciente. El nombre no está fijado en el código y siempre se propone la última versión publicada.
-   - **Descarga directa:** descarga la ISO dentro de la aplicación por tramos y desde varias fuentes a la vez: SourceForge y, si está disponible, la descarga alternativa de Google Drive publicada en la release [`Gdrive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/Gdrive). Si SourceForge no lista ni sirve la ISO, usa como respaldo **Internet Archive**, con el enlace publicado en la release [`IArchive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/IArchive). Se reanuda tras un corte y solo acepta la ISO si su **MD5** coincide con el publicado (el de SourceForge o, para una ISO que solo está en Internet Archive, el que calcula Internet Archive).
+   - Localiza la última ISO `WinSlim*.iso`: la publicada en la release `IArchive` (Internet Archive) y, como respaldo, la más reciente de la raíz del proyecto en el RSS de SourceForge. El nombre no está fijado en el código.
+   - **Descarga directa:** descarga la ISO dentro de la aplicación por tramos y desde varias fuentes a la vez: **Internet Archive**, con el enlace publicado en la release [`IArchive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/IArchive), y, si está disponible, la descarga alternativa de Google Drive publicada en la release [`Gdrive`](https://github.com/Christianlg97/WinSlim_Mirroring/releases/tag/Gdrive). Al pulsar el botón comprueba de nuevo Internet Archive; si no sirve la ISO, o deja de responder durante la descarga, usa como respaldo **SourceForge**. Se reanuda tras un corte y solo acepta la ISO si su **MD5** coincide con el publicado (el de SourceForge o, para una ISO que no está en su RSS, el que calcula Internet Archive).
    - **Descarga alternativa externa:** abre el enlace de Google Drive en el navegador.
    - **ISO local:** permite elegir una imagen ya descargada y continuar sin conexión.
-   - Indica por separado si cada servidor ofrece la ISO: «Mirror 1» (SourceForge) y «Mirror 2» (Internet Archive), los dos de la descarga directa, y «Descarga alternativa externa» (Google Drive); cada uno, disponible o no disponible.
+   - Indica por separado si cada servidor ofrece la ISO: «Mirror 1» (Internet Archive) y «Mirror 2» (SourceForge), los dos de la descarga directa, y «Descarga alternativa externa» (Google Drive); cada uno, disponible o no disponible.
 2. **Elegir el USB (paso 02):** detecta las unidades USB sin permisos de administrador y excluye los discos del sistema.
 3. **Preparar el USB (paso 03):**
-   - Instala el paquete **oficial de Ventoy 1.1.17** incluido en la aplicación (comprobado por SHA-256 antes de usarlo), con el esquema de particiones (MBR o GPT) y el sistema de archivos (exFAT o NTFS) elegidos: partición de arranque `VTOYEFI` y partición de datos con la etiqueta **WinSlim USB**. Pide confirmar el borrado y vuelve a comprobar la identidad del disco justo antes de modificarlo.
-   - Si el USB ya tiene Ventoy, puede copiar la ISO sin formatear ni borrar los demás archivos.
+   - Instala **Ventoy 1.1.19 con las modificaciones de WinSlim** incluido en la aplicación (comprobado por SHA-256 antes de usarlo): admite ratón en el menú de arranque UEFI cuando el equipo lo permite (si no, se usa el teclado como siempre), con el esquema de particiones (MBR o GPT) y el sistema de archivos (exFAT o NTFS) elegidos: partición de arranque `VTOYEFI` y partición de datos con la etiqueta **WinSlim USB**. Pide confirmar el borrado y vuelve a comprobar la identidad del disco justo antes de modificarlo.
+   - Si el USB ya tiene Ventoy, puede copiar la ISO sin formatear ni borrar los demás archivos. Si su Ventoy es anterior al incluido, ofrece «Actualizar y copiar la ISO», «Solo copiar la ISO» o «Solo actualizar Ventoy»; la actualización también conserva las particiones y los archivos.
    - Copia la ISO tal cual, sin extraer su contenido, y la verifica por MD5 releyéndola del USB sin la caché del sistema, lo que detecta pendrives defectuosos o de capacidad falsa.
-   - Instala el tema GRUB **WinSlim** en `/ventoy/winslim-theme` y configura `ventoy/ventoy.json` con el menú gráfico, el idioma `es_ES` y el texto de versión de Ventoy oculto. Conserva el resto de la configuración existente y no sustituye un tema personalizado distinto.
+   - Instala la interfaz de arranque **WinSlim** en `/ventoy/winslim-theme` (mismo estilo que la aplicación, pensada para ratón y teclado: filas grandes, botones de BIOS/UEFI, reinicio y apagado, y atajos de Ventoy en botones) y configura `ventoy/ventoy.json` con el menú gráfico y el idioma `es_ES`. Conserva el resto de la configuración existente y no sustituye un tema personalizado distinto.
 4. **Al terminar:** muestra el estado de TPM y Secure Boot, avisa de desactivar Secure Boot para evitar «Security Violation [0x0]» y permite reiniciar hacia el menú de arranque (Inicio avanzado en Windows, configuración del firmware en Linux).
+5. **TPM y Secure Boot (barra inferior):** deshabilitados se muestran con punto y texto en verde. TPM habilitado se muestra con un triángulo de aviso amarillo y, al pasar el ratón, explica que WinSlim no lo necesita y que conviene activarlo solo para juegos con antitrampas que lo exijan. Secure Boot habilitado se muestra en rojo y explica que WinSlim no se puede instalar con él activado; su botón «+ info» abre una guía breve para desactivarlo (buscar «secure» en la BIOS, F10 y Enter) con un botón «Ir a la BIOS» que reinicia el equipo directamente en la configuración del firmware (en Windows pide permiso de administrador).
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User as Usuario
     participant App as WinSlim USB Creator
+    participant IA as Internet Archive
     participant SF as SourceForge
     participant ALT as Descarga alternativa (Google Drive)
     participant Disk as Unidad USB
 
+    App->>IA: ISO de la release IArchive (tamaño y MD5 del item)
     App->>SF: Consulta el RSS (última WinSlim*.iso y su MD5)
-    App->>SF: Comprueba que la ISO se puede descargar
+    par Comprobación a la vez
+        App->>IA: ¿Sirve la ISO? («Mirror 1»)
+    and
+        App->>SF: ¿Sirve la misma ISO? («Mirror 2»)
+    end
     User->>App: Descarga directa de la ISO
     par Tramos en paralelo
-        App->>SF: Peticiones Range
+        App->>IA: Peticiones Range
     and
         App->>ALT: Peticiones Range (si está disponible)
     end
+    Note over App,SF: SourceForge entra solo si Internet Archive no sirve la ISO o deja de responder
     App->>App: Verifica tamaño y MD5
     User->>App: Elige USB, esquema de partición y sistema de archivos
-    App->>Disk: Instala Ventoy 1.1.17 o reutiliza el existente
+    App->>Disk: Instala Ventoy 1.1.19 WinSlim, lo actualiza o reutiliza el existente
     App->>Disk: Copia la ISO y la verifica por MD5 sin caché
     App->>Disk: Tema GRUB WinSlim y ventoy.json
     Disk-->>User: USB listo para arrancar e instalar

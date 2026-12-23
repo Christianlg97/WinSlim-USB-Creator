@@ -343,6 +343,114 @@ component SourceIndicator inherits HorizontalLayout {
     }
 }
 
+// Triángulo de aviso con exclamación, de 16×14 px.
+component WarningIcon inherits Rectangle {
+    in property <color> tint;
+    width: 16px;
+    height: 14px;
+    background: transparent;
+    // El trazo del mismo color redondea las esquinas del triángulo.
+    Path {
+        width: 16px; height: 14px;
+        viewbox-width: 16; viewbox-height: 14;
+        commands: "M 8 1.2 L 15 13 L 1 13 Z";
+        fill: root.tint;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        stroke-line-join: round;
+    }
+    Path {
+        width: 16px; height: 14px;
+        viewbox-width: 16; viewbox-height: 14;
+        commands: "M 7.1 4.9 L 8.9 4.9 L 8.5 9.1 L 7.5 9.1 Z M 7.05 11 A 0.95 0.95 0 1 0 8.95 11 A 0.95 0.95 0 1 0 7.05 11 Z";
+        fill: #1d1d1d;
+    }
+}
+
+// Colores de los indicadores de TPM y Secure Boot y de sus explicaciones.
+global FirmwareColors {
+    out property <color> ok: #51cc79;
+    out property <color> ok-text: #9be4ae;
+    out property <color> warning: #f2c14e;
+    out property <color> danger: #ef6666;
+    out property <color> unknown: #9d9d9d;
+}
+
+// Estado de TPM o Secure Boot en la barra inferior. `tone`: 0 gris (comprobando o no
+// se pudo comprobar), 1 punto y texto verdes (desactivado), 2 aviso amarillo y 3 aviso
+// rojo (activado: triángulo con exclamación en lugar del punto). Con aviso, pasar el
+// ratón por encima abre su explicación (`firmware-tip` en MainWindow).
+component FirmwareIndicator inherits Rectangle {
+    in property <string> text;
+    in property <int> tone;
+    out property <bool> hovered: touch.has-hover;
+    private property <color> tone-color: root.tone == 1 ? FirmwareColors.ok
+        : root.tone == 2 ? FirmwareColors.warning
+        : root.tone == 3 ? FirmwareColors.danger : FirmwareColors.unknown;
+    // Su ancho natural: los indicadores quedan juntos a la derecha de la barra.
+    horizontal-stretch: 0;
+    background: transparent;
+    HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: root.tone >= 2 ? 16px : 9px;
+            height: 18px;
+            background: transparent;
+            if root.tone < 2 : Rectangle {
+                y: 5px; width: 8px; height: 8px; border-radius: 4px;
+                background: root.tone-color;
+            }
+            if root.tone >= 2 : WarningIcon { y: 2px; tint: root.tone-color; }
+        }
+        LiveText {
+            text: root.text;
+            base-color: root.tone == 0 ? #d0d0d0 : root.tone == 1 ? FirmwareColors.ok-text : root.tone-color;
+            font-size: 13px;
+            font-weight: root.tone >= 2 ? 600 : 400;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+    }
+    touch := TouchArea { }
+}
+
+// Paso numerado de la guía para desactivar Secure Boot.
+component GuideStep inherits HorizontalLayout {
+    in property <string> number;
+    in property <string> text;
+    spacing: 12px;
+    // El número queda arriba aunque el texto ocupe dos líneas.
+    VerticalLayout {
+        alignment: start;
+        Rectangle {
+            width: 24px; height: 24px;
+            border-radius: 12px;
+            background: #3a3a3a;
+            border-color: #aaaaaa66;
+            border-width: 1px;
+            Text {
+                text: root.number;
+                color: #f0f0f0;
+                font-size: 12px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    // La primera línea, centrada con el número.
+    VerticalLayout {
+        padding-top: 3px;
+        horizontal-stretch: 1;
+        Text {
+            text: root.text;
+            color: #d7dbe0;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "WinSlim USB Creator";
     icon: @image-url("../assets/icon.png");
@@ -363,10 +471,10 @@ export component MainWindow inherits Window {
     in-out property <string> iso-name: "Ninguna ISO seleccionada";
     in-out property <string> iso-size: "";
     // Descarga directa (en la aplicación), cada servidor por separado: -1 no sirve la ISO;
-    // 0 comprobando; 1 la sirve. «Mirror 1» es SourceForge y «Mirror 2», Internet Archive
-    // (respaldo cuando SourceForge no ofrece la ISO).
-    in-out property <int> sourceforge-availability: 0;
+    // 0 comprobando; 1 la sirve. «Mirror 1» es Internet Archive (el principal) y
+    // «Mirror 2», SourceForge (respaldo cuando Internet Archive no ofrece la ISO).
     in-out property <int> archive-availability: 0;
+    in-out property <int> sourceforge-availability: 0;
     // Descarga alternativa externa (Google Drive, en el navegador): -1 no disponible; 0 comprobando;
     // 1 enlace accesible.
     in-out property <int> alternative-availability: 0;
@@ -383,12 +491,12 @@ export component MainWindow inherits Window {
     // pasa a una segunda fila y la tarjeta del paso 01 crece 30 px (20 de la fila y 10 de
     // separación).
     private property <bool> sources-wrapped: root.sources-shown && root.width < 900px;
-    // 1 verde, -1 rojo, 0 gris para el primer indicador de la fila («Mirror 1» con los
-    // servidores ya comprobados).
+    // 1 verde, -1 rojo, 0 gris para el primer indicador de la fila («Mirror 1», Internet
+    // Archive, con los servidores ya comprobados).
     private property <int> main-tone: root.local-iso-shown ? 1
         : root.downloaded-shown ? (root.iso-verified && !root.verifying ? 1 : 0)
-        : root.servers-pending ? 0 : root.sourceforge-availability == 1 ? 1 : -1;
-    // Ni SourceForge ni Internet Archive ofrecen la ISO, pero la descarga alternativa sí.
+        : root.servers-pending ? 0 : root.archive-availability == 1 ? 1 : -1;
+    // Ni Internet Archive ni SourceForge ofrecen la ISO, pero la descarga alternativa sí.
     private property <bool> alternative-only: root.sourceforge-availability == -1 && root.archive-availability == -1
         && root.alternative-availability == 1;
     // Sin ISO localizada ni descargada: se ofrece la alternativa junto a la búsqueda.
@@ -398,6 +506,29 @@ export component MainWindow inherits Window {
     // -2: comprobando; -1: no se pudo comprobar; 0: deshabilitado; 1: habilitado.
     in-out property <int> tpm-status: -2;
     in-out property <int> secure-boot-status: -2;
+    // Explicación abierta sobre los indicadores de la barra inferior: 0 ninguna, 1 TPM,
+    // 2 Secure Boot. Se abre al pasar el ratón por un indicador con aviso y sigue abierta
+    // mientras el ratón esté sobre el indicador o sobre la explicación (la de Secure
+    // Boot tiene un botón); se cierra 300 ms después de salir de ambos.
+    private property <int> firmware-tip: 0;
+    private property <bool> firmware-tip-hovered: false;
+    private property <bool> firmware-tip-shown: !root.modal-visible
+        && ((root.firmware-tip == 1 && root.tpm-status == 1)
+            || (root.firmware-tip == 2 && root.secure-boot-status == 1));
+    // Guía para desactivar Secure Boot («+ info» en su explicación).
+    private property <bool> secure-boot-guide-visible: false;
+    // «Ir a la BIOS» de la guía: reinicio solicitado y error si no se pudo.
+    in-out property <bool> firmware-restart-pending: false;
+    in-out property <string> firmware-restart-message: "";
+    private property <bool> modal-visible: root.confirm-visible || root.logs-visible || root.success-visible
+        || root.close-confirm-visible || root.secure-boot-guide-visible;
+    // Un modal tapa la explicación: se cierra para que no siga abierta al volver.
+    changed modal-visible => {
+        if (root.modal-visible) {
+            root.firmware-tip = 0;
+            root.firmware-tip-hovered = false;
+        }
+    }
     in-out property <float> progress: 0;
     in-out property <bool> busy: false;
     in-out property <bool> usb-detecting: false;
@@ -416,17 +547,30 @@ export component MainWindow inherits Window {
     in-out property <bool> preparing: false;
     in-out property <bool> close-confirm-visible: false;
     in-out property <bool> confirm-visible: false;
-    in-out property <bool> confirm-reinstall: false;
+    // Modo de la preparación que se confirma: 0 instalar o copiar, 1 formatear de
+    // nuevo, 2 actualizar Ventoy y copiar, 3 solo actualizar Ventoy.
+    in-out property <int> confirm-mode: 0;
     in-out property <string> confirm-disk: "";
     in-out property <int> selected-disk: -1;
     in-out property <[DiskRow]> disks: [];
     in-out property <bool> gpt: false;
     in-out property <bool> ntfs: false;
     in-out property <bool> reuse-ventoy: false;
+    // Ventoy del USB seleccionado: texto del paso 02, si se puede actualizar y
+    // la opción elegida (0 actualizar y copiar, 1 solo copiar, 2 solo actualizar).
+    in-out property <string> ventoy-status: "";
+    in-out property <bool> ventoy-can-update: false;
+    in-out property <int> ventoy-action: 0;
+    in property <string> ventoy-bundled: "";
+    private property <string> ventoy-select-help: "Actualiza Ventoy a la versión " + root.ventoy-bundled + " de WinSlim (interfaz nueva y ratón) sin borrar los archivos del USB.";
+    private property <[string]> ventoy-select-options: ["Actualizar y copiar la ISO", "Solo copiar la ISO", "Solo actualizar Ventoy"];
+    private property <int> reuse-mode: !root.ventoy-can-update || root.ventoy-action == 1 ? 0 : root.ventoy-action == 0 ? 2 : 3;
     in-out property <bool> logs-visible: false;
     in-out property <string> log-text: "";
     in-out property <bool> success-visible: false;
     in-out property <string> success-detail: "";
+    // La preparación terminada solo actualizó Ventoy (no copió ninguna ISO).
+    in-out property <bool> success-update-only: false;
     in-out property <string> restart-message: "";
     in-out property <string> restart-instructions: "";
     in-out property <bool> restart-pending: false;
@@ -444,7 +588,7 @@ export component MainWindow inherits Window {
     callback open-downloads-folder();
     callback refresh-usb();
     callback select-disk(int);
-    callback request-prepare(bool);
+    callback request-prepare(int);
     callback confirm-prepare();
     callback cancel-prepare();
     callback show-logs();
@@ -458,6 +602,35 @@ export component MainWindow inherits Window {
     callback confirm-close();
     callback cancel-close();
     callback restart-to-usb();
+    callback restart-to-firmware();
+
+    function show-firmware-tip(tip: int) {
+        // El ratón está sobre el indicador, no sobre la explicación.
+        root.firmware-tip-hovered = false;
+        root.firmware-tip = tip;
+        firmware-tip-close.stop();
+    }
+
+    // Cierra la explicación dentro de 300 ms si el ratón no vuelve a ella ni a su
+    // indicador. `restart()` no arranca un Timer parado y `start()` no reinicia la
+    // cuenta de uno en marcha: hacen falta los dos.
+    function schedule-firmware-tip-close() {
+        firmware-tip-close.start();
+        firmware-tip-close.restart();
+    }
+
+    firmware-tip-close := Timer {
+        interval: 300ms;
+        running: false;
+        triggered() => {
+            self.stop();
+            if (!root.firmware-tip-hovered
+                && !(root.firmware-tip == 1 && tpm-indicator.hovered)
+                && !(root.firmware-tip == 2 && secure-boot-indicator.hovered)) {
+                root.firmware-tip = 0;
+            }
+        }
+    }
 
     VerticalLayout {
         width: parent.width;
@@ -609,7 +782,7 @@ export component MainWindow inherits Window {
                                 : root.iso-stage == 3
                                 ? "La ISO ya está descargada y lista para el paso 02. Puedes verificar su integridad antes de continuar."
                                 : root.alternative-mode
-                                ? "La ISO no está disponible para descarga directa (SourceForge ni Internet Archive). Prueba con «Descarga alternativa externa de la ISO» o elige una imagen de tu equipo con «Cargar ISO local»."
+                                ? "La ISO no está disponible para descarga directa (Internet Archive ni SourceForge). Prueba con «Descarga alternativa externa de la ISO» o elige una imagen de tu equipo con «Cargar ISO local»."
                                 : "Selecciona «Buscar última ISO de WinSlim en línea» para consultar la versión más reciente, o «Cargar ISO local» para elegir una imagen de tu equipo.";
                             base-color: #b9c0cc;
                             font-size: 14px;
@@ -665,7 +838,7 @@ export component MainWindow inherits Window {
                                     : root.downloaded-shown && root.iso-verified ? "ISO descargada: integridad verificada"
                                     : root.downloaded-shown ? "ISO descargada: integridad sin verificar"
                                     : root.servers-pending ? "Conectando con los servidores de descarga…"
-                                    : root.sourceforge-availability == 1 ? "Mirror 1: disponible"
+                                    : root.archive-availability == 1 ? "Mirror 1: disponible"
                                     : "Mirror 1: no disponible";
                                 base-color: root.main-tone == 1 ? #9be4ae : root.main-tone == -1 ? #f0a4a4 : #afb4bd;
                                 font-size: 14px;
@@ -676,7 +849,7 @@ export component MainWindow inherits Window {
                             if root.sources-shown : Rectangle { width: 14px; background: transparent; }
                             if root.sources-shown : SourceIndicator {
                                 label: "Mirror 2";
-                                available: root.archive-availability == 1;
+                                available: root.sourceforge-availability == 1;
                             }
                             if root.sources-shown && !root.sources-wrapped : Rectangle { width: 14px; background: transparent; }
                             if root.sources-shown && !root.sources-wrapped : SourceIndicator {
@@ -903,7 +1076,7 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             ActionButton {
                                 label: "Descarga directa de la ISO";
-                                help-text: "Descarga automáticamente la versión más reciente de la ISO desde la aplicación: desde SourceForge o, si no está disponible, desde Internet Archive. Una vez completada la descarga, la ISO se cargará y quedará lista para continuar.";
+                                help-text: "Descarga automáticamente la versión más reciente de la ISO desde la aplicación: desde Internet Archive o, si no está disponible, desde SourceForge. Una vez completada la descarga, la ISO se cargará y quedará lista para continuar.";
                                 help-detailed: true;
                                 min-width: 210px;
                                 horizontal-stretch: 1;
@@ -943,7 +1116,7 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             ActionButton {
                                 label: "Descarga directa de la ISO";
-                                help-text: "Descarga automáticamente la versión más reciente de la ISO desde la aplicación: desde SourceForge o, si no está disponible, desde Internet Archive. Una vez completada la descarga, la ISO se cargará y quedará lista para continuar.";
+                                help-text: "Descarga automáticamente la versión más reciente de la ISO desde la aplicación: desde Internet Archive o, si no está disponible, desde SourceForge. Una vez completada la descarga, la ISO se cargará y quedará lista para continuar.";
                                 help-detailed: true;
                                 min-width: 210px;
                                 horizontal-stretch: 1;
@@ -1010,7 +1183,7 @@ export component MainWindow inherits Window {
                             Text { text: "Selecciona la unidad USB en la que prepararemos la instalación de la ISO de WinSlim."; color: #f0f2f5; font-size: 16px; font-weight: 700; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
                             ActionButton { label: "Volver a detectar unidades"; help-text: "Vuelve a buscar las unidades USB conectadas y actualiza la lista."; help-align-right: true; width: 220px; enabled: !root.busy; clicked => { root.refresh-usb(); } }
                         }
-                        LiveText { text: root.usb-detecting ? "Buscando unidades USB…" : root.disks.length == 0 ? "No se detectaron unidades USB" : root.reuse-ventoy ? "Ventoy detectado: puedes copiar sin borrar o formatear la unidad de nuevo" : "La unidad seleccionada se formateará y perderá todo su contenido."; base-color: #afb4bd; font-size: 14px; font-weight: 700; }
+                        LiveText { text: root.usb-detecting ? "Buscando unidades USB…" : root.disks.length == 0 ? "No se detectaron unidades USB" : root.reuse-ventoy ? root.ventoy-status : "La unidad seleccionada se formateará y perderá todo su contenido."; base-color: #afb4bd; font-size: 14px; font-weight: 700; wrap: word-wrap; }
                         HorizontalLayout {
                             padding-top: 6px;
                             spacing: 12px;
@@ -1085,7 +1258,8 @@ export component MainWindow inherits Window {
                 }
 
                 Rectangle {
-                    height: root.reuse-ventoy ? (root.width < 900px ? 216px : 190px) : (root.width < 900px ? 160px : 140px);
+                    // Por debajo de 900 px, «Ventoy del USB» va en su propia fila.
+                    height: root.reuse-ventoy ? (root.width < 900px ? (root.ventoy-can-update ? 290px : 216px) : 190px) : (root.width < 900px ? 160px : 140px);
                     border-radius: 14px;
                     background: root.active-step == 3 ? #202020ee : root.active-step > 3 ? #191919e8 : #161616e6;
                     border-color: root.active-step == 3 ? #d8d8d8ae : root.active-step > 3 ? #99999970 : #77777755;
@@ -1109,6 +1283,8 @@ export component MainWindow inherits Window {
                             LiveText {
                                 text: root.preparation-complete
                                     ? "USB preparado. Puedes cerrar la aplicación o iniciar desde la unidad."
+                                    : root.reuse-ventoy && root.ventoy-can-update
+                                    ? "Actualiza Ventoy o copia la ISO sin borrar los archivos, o formatea y prepara de nuevo la unidad."
                                     : root.reuse-ventoy
                                     ? "Copia la ISO sin borrar los archivos, o formatea y prepara de nuevo la unidad con el formato seleccionado."
                                     : "Elige el formato de la unidad y pulsa «Preparar USB» para instalar Ventoy y copiar la ISO.";
@@ -1128,7 +1304,7 @@ export component MainWindow inherits Window {
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                             Rectangle {
                                 width: 156px; background: transparent;
-                                ActionButton { y: 24px; width: parent.width; label: "Preparar USB"; help-text: "Prepara el USB para arrancar y copia la ISO elegida. Se borrarán los archivos de la unidad."; help-align-right: true; help-above: true; primary: true; enabled: !root.busy && root.selected-disk >= 0 && root.iso-stage >= 2; clicked => { root.request-prepare(false); } }
+                                ActionButton { y: 24px; width: parent.width; label: "Preparar USB"; help-text: "Prepara el USB para arrancar y copia la ISO elegida. Se borrarán los archivos de la unidad."; help-align-right: true; help-above: true; primary: true; enabled: !root.busy && root.selected-disk >= 0 && root.iso-stage >= 2; clicked => { root.request-prepare(0); } }
                             }
                         }
                         if root.reuse-ventoy : VerticalLayout {
@@ -1139,13 +1315,45 @@ export component MainWindow inherits Window {
                                 spacing: 20px;
                                 FormatSelect { caption: "Esquema de partición"; help-text: "Elige cómo se organiza el arranque del USB. MBR funciona en más equipos."; options: ["MBR (recomendado)", "GPT"]; current-index: root.gpt ? 1 : 0; width: 175px; enabled: !root.busy; selected(index) => { root.gpt = index == 1; } }
                                 FormatSelect { caption: "Sistema de archivos"; help-text: "Elige el formato para preparar de nuevo el USB. exFAT funciona con más sistemas."; options: ["exFAT (recomendado)", "NTFS"]; current-index: root.ntfs ? 1 : 0; width: 195px; enabled: !root.busy; selected(index) => { root.ntfs = index == 1; } }
+                                if root.ventoy-can-update && root.width >= 900px : FormatSelect {
+                                    caption: "Ventoy del USB";
+                                    help-text: root.ventoy-select-help;
+                                    options: root.ventoy-select-options;
+                                    current-index: root.ventoy-action;
+                                    width: 225px;
+                                    enabled: !root.busy;
+                                    selected(index) => { root.ventoy-action = index; }
+                                }
+                            }
+                            if root.ventoy-can-update && root.width < 900px : HorizontalLayout {
+                                height: 64px;
+                                FormatSelect {
+                                    caption: "Ventoy del USB";
+                                    help-text: root.ventoy-select-help;
+                                    options: root.ventoy-select-options;
+                                    current-index: root.ventoy-action;
+                                    width: 225px;
+                                    enabled: !root.busy;
+                                    selected(index) => { root.ventoy-action = index; }
+                                }
+                                Rectangle { horizontal-stretch: 1; background: transparent; }
                             }
                             HorizontalLayout {
                                 height: 40px;
                                 spacing: 12px;
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                                ActionButton { label: "Copiar ISO al USB seleccionado"; help-text: "Copia la ISO al USB sin borrar los demás archivos de la unidad."; help-above: true; width: 245px; primary: true; enabled: !root.busy && root.selected-disk >= 0 && root.iso-stage >= 2; clicked => { root.request-prepare(false); } }
-                                ActionButton { label: "Formatear y preparar de nuevo"; help-text: "Borra el USB, vuelve a prepararlo para arrancar y copia la ISO elegida."; help-align-right: true; help-above: true; width: 255px; enabled: !root.busy && root.selected-disk >= 0 && root.iso-stage >= 2; clicked => { root.request-prepare(true); } }
+                                ActionButton {
+                                    label: root.reuse-mode == 2 ? "Actualizar y copiar la ISO" : root.reuse-mode == 3 ? "Actualizar Ventoy" : "Copiar ISO al USB seleccionado";
+                                    help-text: root.reuse-mode == 2 ? "Actualiza Ventoy sin borrar los archivos del USB y después copia la ISO."
+                                        : root.reuse-mode == 3 ? "Actualiza Ventoy sin borrar los archivos del USB. No se copia ninguna ISO."
+                                        : "Copia la ISO al USB sin borrar los demás archivos de la unidad.";
+                                    help-above: true;
+                                    width: 245px;
+                                    primary: true;
+                                    enabled: !root.busy && root.selected-disk >= 0 && (root.iso-stage >= 2 || root.reuse-mode == 3);
+                                    clicked => { root.request-prepare(root.reuse-mode); }
+                                }
+                                ActionButton { label: "Formatear y preparar de nuevo"; help-text: "Borra el USB, vuelve a prepararlo para arrancar y copia la ISO elegida."; help-align-right: true; help-above: true; width: 255px; enabled: !root.busy && root.selected-disk >= 0 && root.iso-stage >= 2; clicked => { root.request-prepare(1); } }
                             }
                         }
                     }
@@ -1167,32 +1375,33 @@ export component MainWindow inherits Window {
                 spacing: 7px;
                 // Hasta dos líneas: las indicaciones largas no se cortan en ventanas estrechas.
                 LiveText { text: root.status-text; base-color: #f1f3f6; font-size: 16px; font-weight: 700; wrap: word-wrap; overflow: elide; vertical-stretch: 1; }
+                // WinSlim no necesita TPM (aviso amarillo si está habilitado) y no se puede
+                // instalar con Secure Boot habilitado (aviso rojo). Deshabilitados, en verde.
                 HorizontalLayout {
                     height: 18px;
-                    spacing: 6px;
+                    spacing: 18px;
                     Rectangle { horizontal-stretch: 1; background: transparent; }
-                    Rectangle {
-                        width: 9px; height: 18px; background: transparent;
-                        Rectangle {
-                            y: 5px; width: 8px; height: 8px; border-radius: 4px;
-                            background: root.tpm-status == 1 ? #51cc79 : root.tpm-status == 0 ? #e7a34f : #9d9d9d;
-                        }
-                    }
-                    LiveText {
+                    tpm-indicator := FirmwareIndicator {
                         text: root.tpm-status == 1 ? "TPM: Habilitado" : root.tpm-status == 0 ? "TPM: Deshabilitado / no disponible" : root.tpm-status == -2 ? "TPM: Comprobando…" : "TPM: No se pudo comprobar";
-                        base-color: #d0d0d0; font-size: 13px; vertical-alignment: center; horizontal-stretch: 0;
-                    }
-                    Rectangle { width: 12px; background: transparent; }
-                    Rectangle {
-                        width: 9px; height: 18px; background: transparent;
-                        Rectangle {
-                            y: 5px; width: 8px; height: 8px; border-radius: 4px;
-                            background: root.secure-boot-status == 1 ? #e56868 : root.secure-boot-status == 0 ? #51cc79 : #9d9d9d;
+                        tone: root.tpm-status == 1 ? 2 : root.tpm-status == 0 ? 1 : 0;
+                        changed hovered => {
+                            if (self.hovered && root.tpm-status == 1) {
+                                root.show-firmware-tip(1);
+                            } else if (!self.hovered) {
+                                root.schedule-firmware-tip-close();
+                            }
                         }
                     }
-                    LiveText {
+                    secure-boot-indicator := FirmwareIndicator {
                         text: root.secure-boot-status == 1 ? "Secure Boot: Habilitado" : root.secure-boot-status == 0 ? "Secure Boot: Deshabilitado" : root.secure-boot-status == -2 ? "Secure Boot: Comprobando…" : "Secure Boot: No se pudo comprobar";
-                        base-color: #d0d0d0; font-size: 13px; vertical-alignment: center; horizontal-stretch: 0;
+                        tone: root.secure-boot-status == 1 ? 3 : root.secure-boot-status == 0 ? 1 : 0;
+                        changed hovered => {
+                            if (self.hovered && root.secure-boot-status == 1) {
+                                root.show-firmware-tip(2);
+                            } else if (!self.hovered) {
+                                root.schedule-firmware-tip-close();
+                            }
+                        }
                     }
                 }
                 Rectangle {
@@ -1200,6 +1409,152 @@ export component MainWindow inherits Window {
                     border-radius: 3px;
                     background: #77777777;
                     Rectangle { x: 0px; width: parent.width * root.progress; height: parent.height; border-radius: 3px; background: #e3e6eb; }
+                }
+            }
+        }
+    }
+
+    // Explicación de TPM o Secure Boot encima de su indicador (ver `firmware-tip`). Va
+    // sobre la ventana y no en un PopupWindow: un PopupWindow abierto no deja saber si
+    // el ratón sigue sobre el indicador, y la de Secure Boot tiene un botón.
+    if root.firmware-tip-shown : tip := Rectangle {
+        property <bool> secure-boot: root.firmware-tip == 2;
+        property <color> accent: self.secure-boot ? FirmwareColors.danger : FirmwareColors.warning;
+        property <length> anchor-x: self.secure-boot
+            ? secure-boot-indicator.absolute-position.x + secure-boot-indicator.width / 2
+            : tpm-indicator.absolute-position.x + tpm-indicator.width / 2;
+        property <length> anchor-y: self.secure-boot ? secure-boot-indicator.absolute-position.y : tpm-indicator.absolute-position.y;
+        width: Math.min(root.width - 24px, 360px);
+        height: self.secure-boot ? 128px : 126px;
+        x: Math.max(12px, Math.min(root.width - self.width - 12px, self.anchor-x - self.width / 2));
+        y: self.anchor-y - self.height - 10px;
+        background: transparent;
+        // Envuelve el contenido: mantiene `has-hover` también sobre el botón «+ info».
+        TouchArea {
+            changed has-hover => {
+                root.firmware-tip-hovered = self.has-hover;
+                if (!self.has-hover) {
+                    root.schedule-firmware-tip-close();
+                }
+            }
+            Rectangle {
+                border-radius: 12px;
+                background: #232323f8;
+                border-color: tip.accent.transparentize(45%);
+                border-width: 1px;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        height: 20px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            WarningIcon { tint: tip.accent; }
+                        }
+                        Text {
+                            text: tip.secure-boot ? "Secure Boot activado" : "TPM activado";
+                            color: tip.accent;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    Text {
+                        text: tip.secure-boot
+                            ? "WinSlim no se puede instalar con Secure Boot activado. Desactívalo en la BIOS antes de arrancar desde el USB."
+                            : "WinSlim no necesita TPM. Te recomendamos desactivarlo en la BIOS para evitar ruido y actividad innecesaria en el hardware y en el sistema. Actívalo solo cuando un juego con antitrampas (anticheat) lo requiera.";
+                        color: #e6e8eb;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        vertical-stretch: 1;
+                    }
+                    if tip.secure-boot : HorizontalLayout {
+                        ActionButton {
+                            label: "+ info";
+                            width: 66px;
+                            height: 30px;
+                            border-radius: 9px;
+                            clicked => {
+                                // Se cierra con el ratón encima: su `has-hover` ya no cambiará.
+                                root.firmware-tip = 0;
+                                root.firmware-tip-hovered = false;
+                                root.firmware-restart-message = "";
+                                root.secure-boot-guide-visible = true;
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Guía para desactivar Secure Boot: bloquea la ventana hasta elegir una opción.
+    if root.secure-boot-guide-visible : Rectangle {
+        background: #000000c0;
+        TouchArea {
+            scroll-event(event) => { return accept; }
+        }
+        Rectangle {
+            width: Math.min(parent.width - 36px, 560px);
+            height: 408px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: #282828f2;
+            border-color: #aaaaaa77;
+            border-width: 1px;
+            VerticalLayout {
+                padding: 25px;
+                spacing: 14px;
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        WarningIcon { tint: FirmwareColors.danger; }
+                    }
+                    Text { text: "Cómo desactivar Secure Boot"; color: #ffffff; font-size: 21px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                }
+                Text {
+                    text: "WinSlim no se puede instalar con Secure Boot activado. Desactívalo en la BIOS en tres pasos:";
+                    color: #bfc5cd;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                GuideStep { number: "1"; text: "Pulsa «Ir a la BIOS». El equipo se reiniciará y abrirá directamente la configuración de la BIOS."; }
+                GuideStep { number: "2"; text: "Escribe «secure» en el buscador de la BIOS, abre la opción Secure Boot y cámbiala a «Disabled». Si no hay buscador, suele estar en la pestaña Boot o Security."; }
+                GuideStep { number: "3"; text: "Pulsa F10 y después Enter para guardar los cambios. El equipo se reiniciará con Secure Boot desactivado."; }
+                LiveText {
+                    text: root.firmware-restart-message != "" ? root.firmware-restart-message
+                        : root.busy ? "Espera a que termine la operación en curso antes de reiniciar."
+                        : "Guarda tu trabajo antes de continuar: el reinicio es inmediato y puede pedirte permiso de administrador.";
+                    base-color: root.firmware-restart-message != "" ? #f2c3bb : #9aa1ab;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    ActionButton {
+                        label: "Entendido, lo haré más tarde";
+                        width: 230px;
+                        enabled: !root.firmware-restart-pending;
+                        clicked => {
+                            root.secure-boot-guide-visible = false;
+                            root.firmware-restart-message = "";
+                        }
+                    }
+                    ActionButton {
+                        label: root.firmware-restart-pending ? "Reiniciando…" : "Ir a la BIOS";
+                        width: 150px;
+                        primary: true;
+                        enabled: !root.firmware-restart-pending && !root.busy;
+                        clicked => { root.restart-to-firmware(); }
+                    }
                 }
             }
         }
@@ -1224,15 +1579,15 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding: 25px;
                 spacing: 17px;
-                Text { text: root.reuse-ventoy && !root.confirm-reinstall ? "Confirmar copia de la ISO" : "Confirmar formateo del USB"; color: #ffffff; font-size: 21px; font-weight: 700; }
-                Text { text: root.reuse-ventoy && !root.confirm-reinstall ? "Ventoy ya está instalado. Se conservarán sus particiones y archivos en:" : "Se eliminarán todas las particiones y todos los datos de:"; color: #d1d4da; font-size: 14px; wrap: word-wrap; }
+                Text { text: root.confirm-mode >= 2 ? "Confirmar actualización de Ventoy" : root.reuse-ventoy && root.confirm-mode == 0 ? "Confirmar copia de la ISO" : "Confirmar formateo del USB"; color: #ffffff; font-size: 21px; font-weight: 700; }
+                Text { text: root.confirm-mode >= 2 ? "Se actualizará Ventoy a la versión " + root.ventoy-bundled + " de WinSlim. Se conservarán las particiones y archivos de:" : root.reuse-ventoy && root.confirm-mode == 0 ? "Ventoy ya está instalado. Se conservarán sus particiones y archivos en:" : "Se eliminarán todas las particiones y todos los datos de:"; color: #d1d4da; font-size: 14px; wrap: word-wrap; }
                 Text { text: root.confirm-disk; color: #ffffff; font-size: 15px; font-weight: 700; wrap: word-wrap; }
-                Text { text: root.reuse-ventoy && !root.confirm-reinstall ? "Solo se añadirá la ISO. Si ya existe otra con el mismo nombre, se guardará una copia nueva." : root.confirm-reinstall ? "Se reinstalará Ventoy con el formato elegido y después se copiará la ISO." : "Comprueba el modelo y la capacidad antes de continuar."; color: #bfc5cd; font-size: 13px; wrap: word-wrap; }
+                Text { text: root.confirm-mode == 2 ? "Después se copiará la ISO. Si ya existe otra con el mismo nombre, se guardará una copia nueva." : root.confirm-mode == 3 ? "Solo se actualiza el arranque del USB; no se copia ninguna ISO." : root.reuse-ventoy && root.confirm-mode == 0 ? "Solo se añadirá la ISO. Si ya existe otra con el mismo nombre, se guardará una copia nueva." : root.confirm-mode == 1 ? "Se reinstalará Ventoy con el formato elegido y después se copiará la ISO." : "Comprueba el modelo y la capacidad antes de continuar."; color: #bfc5cd; font-size: 13px; wrap: word-wrap; }
                 Rectangle { vertical-stretch: 1; background: transparent; }
                 HorizontalLayout {
                     spacing: 10px;
                     ActionButton { label: "Cancelar"; help-text: "Cierra esta confirmación sin modificar la unidad USB."; help-above: true; width: 130px; clicked => { root.cancel-prepare(); } }
-                    ActionButton { label: root.reuse-ventoy && !root.confirm-reinstall ? "Copiar ISO" : "Borrar y preparar"; help-text: root.reuse-ventoy && !root.confirm-reinstall ? "Confirma la copia de la ISO sin formatear la unidad." : "Confirma el borrado y la preparación de la unidad seleccionada."; help-above: true; width: 175px; primary: true; clicked => { root.confirm-prepare(); } }
+                    ActionButton { label: root.confirm-mode == 2 ? "Actualizar y copiar" : root.confirm-mode == 3 ? "Actualizar Ventoy" : root.reuse-ventoy && root.confirm-mode == 0 ? "Copiar ISO" : "Borrar y preparar"; help-text: root.confirm-mode >= 2 ? "Confirma la actualización de Ventoy sin formatear la unidad." : root.reuse-ventoy && root.confirm-mode == 0 ? "Confirma la copia de la ISO sin formatear la unidad." : "Confirma el borrado y la preparación de la unidad seleccionada."; help-above: true; width: 175px; primary: true; clicked => { root.confirm-prepare(); } }
                 }
             }
         }
@@ -1298,13 +1653,13 @@ export component MainWindow inherits Window {
                 Text { text: "✓"; color: #d8f5dc; font-size: 36px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
             }
             Text {
-                text: "USB preparado correctamente";
+                text: root.success-update-only ? "Ventoy actualizado correctamente" : "USB preparado correctamente";
                 x: 24px; y: 112px; width: parent.width - 48px; height: 34px;
                 color: #ffffff; font-size: 24px; font-weight: 700;
                 horizontal-alignment: center;
             }
             Text {
-                text: "La ISO se ha copiado y verificado. Tu USB ya está listo para instalar WinSlim.";
+                text: root.success-update-only ? "Se ha actualizado el arranque del USB sin borrar sus archivos. Ya puedes iniciar desde la unidad." : "La ISO se ha copiado y verificado. Tu USB ya está listo para instalar WinSlim.";
                 x: 34px; y: 156px; width: parent.width - 68px; height: 46px;
                 color: #d7dbe0; font-size: 15px; wrap: word-wrap;
                 horizontal-alignment: center;

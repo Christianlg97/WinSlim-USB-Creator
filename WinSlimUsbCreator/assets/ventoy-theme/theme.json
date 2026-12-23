@@ -1,0 +1,23 @@
+{
+  "file": [
+    "/ventoy/winslim-theme/l/theme-1920x1080.txt",
+    "/ventoy/winslim-theme/m/theme-1600x900.txt",
+    "/ventoy/winslim-theme/s/theme-1366x768-1280x720-1024x768.txt"
+  ],
+  "resolution_fit": 1,
+  "gfxmode": "1920x1080,1600x900,1366x768,1280x720,1024x768",
+  "display_mode": "GUI",
+  "fonts": [
+    "/ventoy/winslim-theme/fonts/winslim-medium-20.pf2",
+    "/ventoy/winslim-theme/fonts/winslim-regular-15.pf2",
+    "/ventoy/winslim-theme/fonts/winslim-semibold-14.pf2",
+    "/ventoy/winslim-theme/fonts/winslim-medium-17.pf2",
+    "/ventoy/winslim-theme/fonts/winslim-regular-13.pf2",
+    "/ventoy/winslim-theme/fonts/winslim-semibold-12.pf2",
+    "/ventoy/winslim-theme/fonts/winslim-medium-14.pf2",
+    "/ventoy/winslim-theme/fonts/winslim-regular-12.pf2"
+  ],
+  "ventoy_left": "2%",
+  "ventoy_top": "96%",
+  "ventoy_color": "#4a4a4a"
+}

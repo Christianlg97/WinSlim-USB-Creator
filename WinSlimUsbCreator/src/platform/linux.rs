@@ -7,8 +7,9 @@ use std::{
     process::Stdio,
 };
 
-const VENTOY_ARCHIVE: &[u8] = include_bytes!("../../vendor/ventoy-1.1.17-linux.tar.gz");
-const VENTOY_SHA256: &str = "7fb4ed08cef6a6b4d39dd19260d8c80291a78dfdf9af7d461571e23cbbc43805";
+/// Ventoy con las modificaciones de WinSlim (`ventoy-winslim/build.sh`).
+const VENTOY_ARCHIVE: &[u8] = include_bytes!("../../vendor/ventoy-1.1.19-winslim-linux.tar.gz");
+const VENTOY_SHA256: &str = "bbc7eb82e73d7ce8e39a8fc579c851f8c790065fc406f9d0b1724b29b8d4c5b6";
 
 pub(super) fn os_version() -> String {
     Command::new("uname")
@@ -328,9 +329,9 @@ fn ventoy_package() -> Result<PathBuf, String> {
             .map_err(|error| error.to_string())?
             .as_nanos()
     ));
-    let package = staging.join("ventoy-1.1.17");
+    let package = staging.join(format!("ventoy-{BUNDLED_VENTOY_VERSION}"));
     fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
-    let archive = staging.join("ventoy-1.1.17-linux.tar.gz");
+    let archive = staging.join(format!("ventoy-{BUNDLED_VENTOY_VERSION}-linux.tar.gz"));
     fs::write(&archive, VENTOY_ARCHIVE).map_err(|error| error.to_string())?;
     let output = Command::new("tar")
         .arg("-xzf")
@@ -443,17 +444,87 @@ fn mount_data(device: &str) -> Result<PathBuf, String> {
     )
 }
 
+/// Espera a que el sistema vuelva a ver la partición de datos de Ventoy tras
+/// instalarlo o actualizarlo, comprobando que el disco sigue siendo el mismo.
+fn wait_for_ventoy_data(current: &Disk) -> Result<String, String> {
+    for _ in 0..30 {
+        thread::sleep(Duration::from_secs(2));
+        if let Some(updated) = disks()?
+            .into_iter()
+            .find(|item| item.device_path == current.device_path)
+        {
+            if !same_disk(current, &updated) {
+                return Err("El dispositivo USB cambió durante la operación de Ventoy".into());
+            }
+            if let Some(partition) = ventoy_data_location(&updated).ok().flatten() {
+                return Ok(partition);
+            }
+        }
+    }
+    Err("Ventoy terminó, pero no se pudo verificar la partición de datos y VTOYEFI".into())
+}
+
+/// Contenido de `/grub/grub.cfg` de VTOYEFI. Si la partición no está montada,
+/// se monta en solo lectura con udisks y se desmonta después.
+pub(super) fn read_ventoy_grub_cfg(disk: &Disk) -> Option<String> {
+    let efi = disk.volumes.iter().find(|volume| {
+        volume
+            .label
+            .as_deref()
+            .is_some_and(|label| label.eq_ignore_ascii_case("VTOYEFI"))
+    })?;
+    let read = |mount: &str| {
+        let path = Path::new(mount).join("grub").join("grub.cfg");
+        fs::read(&path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .map_err(|error| {
+                log_event(format!(
+                    "WARNING etapa=version_ventoy ruta={} detalle={error}",
+                    path.display()
+                ))
+            })
+            .ok()
+    };
+    if let Some(mount) = efi.mount_path.as_deref() {
+        return read(mount);
+    }
+    let device = efi.device_path.as_deref()?;
+    let output = Command::new("udisksctl")
+        .args(["mount", "--no-user-interaction", "-o", "ro", "-b", device])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        log_event(format!(
+            "WARNING etapa=version_ventoy montar={device} detalle={}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+        return None;
+    }
+    let mount = disks()
+        .ok()?
+        .into_iter()
+        .flat_map(|disk| disk.volumes)
+        .find(|volume| volume.device_path.as_deref() == Some(device))
+        .and_then(|volume| volume.mount_path);
+    let text = mount.as_deref().and_then(read);
+    let _ = Command::new("udisksctl")
+        .args(["unmount", "--no-user-interaction", "-b", device])
+        .output();
+    text
+}
+
 pub(super) fn prepare(
     disk: Disk,
-    iso: Iso,
-    local_iso: PathBuf,
+    iso: Option<(Iso, PathBuf)>,
     gpt: bool,
     ntfs: bool,
     reuse_expected: bool,
-    force_reinstall: bool,
+    mode: PrepareMode,
     weak: slint::Weak<MainWindow>,
 ) -> Result<String, String> {
-    verify_iso_for_usb(&local_iso, &iso, &weak)?;
+    if let Some((iso, local_iso)) = &iso {
+        verify_iso_for_usb(local_iso, iso, &weak)?;
+    }
     status(weak.clone(), "Comprobando la unidad USB…");
     let current = disks()?
         .into_iter()
@@ -463,32 +534,39 @@ pub(super) fn prepare(
         return Err("El USB seleccionado cambió. Vuelve a elegirlo.".into());
     }
     let existing = ventoy_data_location(&current)?;
-    let action = usb_action(reuse_expected, existing.is_some(), force_reinstall)?;
-    let reused = action == UsbAction::CopyExisting;
-    if reused
-        && iso.size > u32::MAX as u64
-        && current.volumes.iter().any(|volume| {
-            volume.partition_number == 1
-                && volume
-                    .file_system
-                    .as_deref()
-                    .is_some_and(|fs| fs.eq_ignore_ascii_case("vfat"))
-        })
-    {
-        return Err("La partición FAT32 de Ventoy no admite una ISO de más de 4 GiB.".into());
-    }
-    if !reused && iso_on_selected_disk(&local_iso, &current) {
-        return Err(
-            "La ISO está guardada en el USB que se va a borrar. Muévela a otra unidad.".into(),
-        );
-    }
-    if !reused && current.size < iso.size + 256 * 1024 * 1024 {
-        return Err("El USB no tiene capacidad suficiente para la ISO y Ventoy".into());
+    let action = usb_action(reuse_expected, existing.is_some(), mode)?;
+    let keeps_data = action.keeps_data();
+    if let Some((iso, local_iso)) = &iso {
+        if keeps_data
+            && iso.size > u32::MAX as u64
+            && current.volumes.iter().any(|volume| {
+                volume.partition_number == 1
+                    && volume
+                        .file_system
+                        .as_deref()
+                        .is_some_and(|fs| fs.eq_ignore_ascii_case("vfat"))
+            })
+        {
+            return Err("La partición FAT32 de Ventoy no admite una ISO de más de 4 GiB.".into());
+        }
+        if !keeps_data && iso_on_selected_disk(local_iso, &current) {
+            return Err(
+                "La ISO está guardada en el USB que se va a borrar. Muévela a otra unidad.".into(),
+            );
+        }
+        // La actualización desmonta las particiones del USB durante unos segundos.
+        if action.updates_ventoy() && iso_on_selected_disk(local_iso, &current) {
+            return Err("La ISO está guardada en el mismo USB. Para actualizar Ventoy, muévela antes a otra unidad o elige «Solo copiar la ISO».".into());
+        }
+        if !keeps_data && current.size < iso.size + 256 * 1024 * 1024 {
+            return Err("El USB no tiene capacidad suficiente para la ISO y Ventoy".into());
+        }
     }
     // Comprobar dependencias antes de iniciar cualquier operación destructiva.
+    let runs_ventoy = action != UsbAction::CopyExisting;
     if !available("udisksctl")
-        || (!reused
-            && (!available("pkexec") || !available("tar") || (ntfs && !available("mkfs.ntfs"))))
+        || (runs_ventoy && (!available("pkexec") || !available("tar")))
+        || (!keeps_data && ntfs && !available("mkfs.ntfs"))
     {
         return Err(
             "Faltan udisksctl, pkexec, tar o mkfs.ntfs para preparar esta unidad en Linux.".into(),
@@ -498,7 +576,7 @@ pub(super) fn prepare(
         .device_path
         .as_deref()
         .ok_or("No se encontró el dispositivo USB")?;
-    let partition = if reused {
+    let partition = if action == UsbAction::CopyExisting {
         status(
             weak.clone(),
             "Ventoy ya está instalado; se conservarán sus datos…",
@@ -506,46 +584,46 @@ pub(super) fn prepare(
         existing.ok_or("No se encontró la partición de datos de Ventoy")?
     } else {
         let stable_device = stable_usb_link(device)?;
-        status(weak.clone(), "Verificando el paquete oficial de Ventoy…");
+        status(weak.clone(), "Verificando el paquete de Ventoy…");
         let package = ventoy_package()?;
-        status(
-            weak.clone(),
-            "Instalando el cargador de arranque GRUB de Ventoy en la unidad USB…",
-        );
         let mut command = Command::new("pkexec");
         command
             .current_dir(&package)
             .arg("/bin/sh")
             .arg(package.join("Ventoy2Disk.sh"));
-        command.arg(if force_reinstall { "-I" } else { "-i" });
-        if gpt {
-            command.arg("-g");
+        if action.updates_ventoy() {
+            status(
+                weak.clone(),
+                "Actualizando Ventoy en el USB; se conservan tus archivos…",
+            );
+            command.arg("-u");
+        } else {
+            status(
+                weak.clone(),
+                "Instalando el cargador de arranque GRUB de Ventoy en la unidad USB…",
+            );
+            command.arg(if action == UsbAction::Reinstall {
+                "-I"
+            } else {
+                "-i"
+            });
+            if gpt {
+                command.arg("-g");
+            }
+            command.args(["-L", "WinSlim USB"]);
         }
-        command.args(["-L", "WinSlim USB"]).arg(&stable_device);
+        command.arg(&stable_device);
+        log_event(format!(
+            "INFO etapa=ventoy_linux accion={action:?} dispositivo={}",
+            stable_device.display()
+        ));
         let result = privileged(command, Some(b"y\ny\n"));
         if let Some(staging) = package.parent() {
             let _ = fs::remove_dir_all(staging);
         }
         result?;
-        let mut found = None;
-        for _ in 0..30 {
-            thread::sleep(Duration::from_secs(2));
-            if let Some(updated) = disks()?
-                .into_iter()
-                .find(|item| item.device_path == current.device_path)
-            {
-                if !same_disk(&current, &updated) {
-                    return Err("El dispositivo USB cambió durante la instalación".into());
-                }
-                found = ventoy_data_location(&updated).ok().flatten();
-                if found.is_some() {
-                    break;
-                }
-            }
-        }
-        let partition = found
-            .ok_or("Ventoy terminó, pero no se pudo verificar la partición de datos y VTOYEFI")?;
-        if ntfs {
+        let partition = wait_for_ventoy_data(&current)?;
+        if !keeps_data && ntfs {
             status(weak.clone(), "Formateando la partición de datos como NTFS…");
             // Algunos escritorios montan exFAT en cuanto Ventoy crea la partición.
             if disks()?
@@ -595,25 +673,31 @@ pub(super) fn prepare(
     {
         return Err("El USB cambió antes de copiar la ISO; operación detenida.".into());
     }
-    let destination = if reused {
-        unused_iso_path(&root, &iso.name)
-    } else {
-        root.join(&iso.name)
+    let copied = match iso {
+        Some((iso, local_iso)) => {
+            let destination = if keeps_data {
+                unused_iso_path(&root, &iso.name)
+            } else {
+                root.join(&iso.name)
+            };
+            remove_stale_usb_copies(&root);
+            if fs_free_bytes(&root)? < iso.size {
+                return Err("La partición no tiene espacio suficiente para la ISO".into());
+            }
+            let temporary = usb_copy_temp_path(&root)?;
+            status(weak.clone(), "Copiando la ISO al USB…");
+            if let Err(error) = copy_with_progress(&local_iso, &temporary, &iso, weak.clone()) {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+            if let Err(error) = publish_iso(&temporary, &destination) {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+            Some(destination)
+        }
+        None => None,
     };
-    remove_stale_usb_copies(&root);
-    if fs_free_bytes(&root)? < iso.size {
-        return Err("La partición no tiene espacio suficiente para la ISO".into());
-    }
-    let temporary = usb_copy_temp_path(&root)?;
-    status(weak.clone(), "Copiando la ISO al USB…");
-    if let Err(error) = copy_with_progress(&local_iso, &temporary, &iso, weak.clone()) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    if let Err(error) = publish_iso(&temporary, &destination) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
     status(weak, "Configurando el tema de arranque de WinSlim…");
     let theme_warning = match install_winslim_ventoy_theme(&root) {
         Ok(_) => "",
@@ -622,12 +706,18 @@ pub(super) fn prepare(
             " · tema no aplicado (consulta Registro)"
         }
     };
-    Ok(format!(
-        "USB preparado: {} · {}{}",
-        disk.friendly_name,
-        destination.display(),
-        theme_warning
-    ))
+    Ok(match copied {
+        Some(destination) => format!(
+            "USB preparado: {} · {}{}",
+            disk.friendly_name,
+            destination.display(),
+            theme_warning
+        ),
+        None => format!(
+            "Ventoy actualizado a {BUNDLED_VENTOY_VERSION} WinSlim: {}{}",
+            disk.friendly_name, theme_warning
+        ),
+    })
 }
 
 pub(super) fn publish_iso(from: &Path, to: &Path) -> Result<(), String> {
@@ -717,6 +807,23 @@ pub(super) fn restart_to_usb() -> Result<(), String> {
 
 pub(super) fn restart_instructions() -> &'static str {
     "Guarda tu trabajo. Linux reiniciará en el menú del firmware para que elijas tu USB."
+}
+
+/// Reinicia el equipo directamente en la configuración de la BIOS/UEFI. Si hace
+/// falta, polkit pide la contraseña de administrador.
+pub(super) fn restart_to_firmware() -> Result<(), String> {
+    let output = Command::new("systemctl")
+        .args(["reboot", "--firmware-setup"])
+        .output()
+        .map_err(|error| format!("No se pudo solicitar el reinicio: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "No se pudo reiniciar en la BIOS: {}. Reinicia el equipo y pulsa la tecla de acceso a la BIOS al encenderlo (suele ser Supr, F2, F10 o F12).",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 pub(super) fn open_folder(path: &Path) -> Result<(), String> {

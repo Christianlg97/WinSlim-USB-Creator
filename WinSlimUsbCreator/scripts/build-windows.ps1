@@ -10,7 +10,7 @@ try {
     $project = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
     if (-not [Environment]::Is64BitOperatingSystem) { Fail 'Se necesita Windows x64.' }
     if (-not (Test-Path (Join-Path $project 'Cargo.toml'))) { Fail 'No se encontro Cargo.toml.' }
-    if (-not (Test-Path (Join-Path $project 'vendor\ventoy-1.1.17-windows.zip'))) { Fail 'Falta el paquete de Ventoy incluido en el proyecto.' }
+    if (-not (Test-Path (Join-Path $project 'vendor\ventoy-1.1.19-winslim-windows.zip'))) { Fail 'Falta el paquete de Ventoy incluido en el proyecto.' }
 
     Write-Step 'Comprobando las herramientas de C++ y Windows SDK'
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
