@@ -1,12 +1,12 @@
 diff --git a/grub/grub.cfg b/grub/grub.cfg
-index 4d530b8..38e0de9 100644
+index 4d530b8..c6d74cc 100644
 --- a/grub/grub.cfg
 +++ b/grub/grub.cfg
 @@ -2622,6 +2622,27 @@ fi
  #Update Secure Boot Policy
  vt_update_sb_policy
  
-+#WinSlim-Revision: 1
++#WinSlim-Revision: 2
 +#WinSlim: mouse pointer support. Hand over to the pointer-enabled GRUB built
 +#from this same Ventoy release; it runs this grub.cfg again with
 +#vtoy_pointer_grub set. Skipped with the strict Secure Boot policy, which only
@@ -41,3 +41,35 @@ index 4d530b8..38e0de9 100644
  fi
  
  if [ -n "$VTOY_DEFAULT_KBD_LAYOUT" ]; then
+@@ -2795,10 +2820,27 @@ else
+     else
+         NO_ISO_MENU="No ISO or supported IMG files found"
+     fi
+-    menuentry "$NO_ISO_MENU (Press enter to reboot ...)" {
+-        echo -e "\n    Rebooting ... "
+-        reboot
+-    }
++    #WinSlim: the stock text above is English only; show it in Spanish when
++    #that is the menu language.
++    vt_cur_menu_lang vtCurLang
++    if [ "$vtCurLang" = "es_ES" ]; then
++        if [ -n "$VTOY_NO_ISO_TIP" ]; then
++            NO_ISO_MENU="No se han encontrado archivos ISO ni IMG compatibles, $VTOY_NO_ISO_TIP"
++        elif [ -n "$VTOY_DEFAULT_SEARCH_ROOT" ]; then
++            NO_ISO_MENU="No se han encontrado archivos ISO ni IMG compatibles, revisa VTOY_DEFAULT_SEARCH_ROOT"
++        else
++            NO_ISO_MENU="No se han encontrado archivos ISO ni IMG compatibles"
++        fi
++        menuentry "$NO_ISO_MENU (pulsa Enter para reiniciar...)" {
++            echo -e "\n    Reiniciando..."
++            reboot
++        }
++    else
++        menuentry "$NO_ISO_MENU (Press enter to reboot ...)" {
++            echo -e "\n    Rebooting ... "
++            reboot
++        }
++    fi
+ fi
+ 
+ 

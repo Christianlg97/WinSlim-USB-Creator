@@ -2446,7 +2446,7 @@ const BUNDLED_VENTOY_VERSION: &str = "1.1.19";
 /// a `/grub/grub.cfg` de VTOYEFI. Se incrementa cuando cambian los archivos de
 /// arranque del paquete sin cambiar la versión de Ventoy, para que la
 /// aplicación ofrezca actualizar los USB ya preparados.
-const WINSLIM_VENTOY_REVISION: u32 = 1;
+const WINSLIM_VENTOY_REVISION: u32 = 2;
 
 /// Ventoy instalado en un USB, según su `/grub/grub.cfg` de VTOYEFI.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4581,6 +4581,13 @@ mod tests {
         assert_eq!(ventoy_update(Some(&found)), VentoyUpdate::UpToDate);
         assert!(ventoy_status_text(Some(&found)).contains("WinSlim"));
 
+        let older_revision = format!(
+            "set VENTOY_VERSION=\"{BUNDLED_VENTOY_VERSION}\"\r\n#WinSlim-Revision: {}\r\n",
+            WINSLIM_VENTOY_REVISION - 1
+        );
+        let found = parse_installed_ventoy(&older_revision).unwrap();
+        assert_eq!(ventoy_update(Some(&found)), VentoyUpdate::Available);
+
         let newer = parse_installed_ventoy("set VENTOY_VERSION=\"9.0\"\n").unwrap();
         assert_eq!(ventoy_update(Some(&newer)), VentoyUpdate::Newer);
         assert_eq!(ventoy_update(None), VentoyUpdate::Unknown);
@@ -4591,6 +4598,21 @@ mod tests {
             std::cmp::Ordering::Less
         );
         assert_eq!(compare_versions("1.1", "1.1.0"), std::cmp::Ordering::Equal);
+    }
+
+    /// La revisión que la aplicación espera debe ser la que el parche escribe
+    /// en grub.cfg; si no, los USB actualizados seguirían viéndose antiguos.
+    #[test]
+    fn grub_cfg_patch_writes_the_expected_winslim_revision() {
+        let patch = include_str!("../ventoy-winslim/patches/grub-cfg.patch");
+        let lines: Vec<&str> = patch
+            .lines()
+            .filter(|line| line.starts_with("+#WinSlim-Revision:"))
+            .collect();
+        assert_eq!(
+            lines,
+            [format!("+#WinSlim-Revision: {WINSLIM_VENTOY_REVISION}")]
+        );
     }
 
     /// Bloque `theme` incluido (theme.json), tal como debe quedar en ventoy.json.

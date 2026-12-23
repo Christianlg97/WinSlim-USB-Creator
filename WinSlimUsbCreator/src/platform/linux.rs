@@ -9,7 +9,7 @@ use std::{
 
 /// Ventoy con las modificaciones de WinSlim (`ventoy-winslim/build.sh`).
 const VENTOY_ARCHIVE: &[u8] = include_bytes!("../../vendor/ventoy-1.1.19-winslim-linux.tar.gz");
-const VENTOY_SHA256: &str = "bbc7eb82e73d7ce8e39a8fc579c851f8c790065fc406f9d0b1724b29b8d4c5b6";
+const VENTOY_SHA256: &str = "c2a8603ca3353439e191fc9a41621bae03e9e8e488de78f1ece8513ce31182df";
 
 pub(super) fn os_version() -> String {
     Command::new("uname")

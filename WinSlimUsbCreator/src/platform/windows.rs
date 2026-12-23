@@ -99,7 +99,7 @@ pub(super) fn os_version() -> String {
 }
 
 /// Ventoy con las modificaciones de WinSlim (`ventoy-winslim/build.sh`).
-const VENTOY_SHA256: &str = "2cfd9a95aeeef22fe8f6764c92276c2f93538d037d7ed146e1adca280829e6de";
+const VENTOY_SHA256: &str = "ae985e804991c4406e0923fe4e5eee68ac0c66d6f566c96cb217031a5bd16051";
 const VENTOY_ARCHIVE: &[u8] = include_bytes!("../../vendor/ventoy-1.1.19-winslim-windows.zip");
 
 // ---------------------------------------------------------------------------

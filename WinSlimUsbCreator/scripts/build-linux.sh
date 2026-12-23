@@ -22,7 +22,7 @@ if [[ ! -f vendor/ventoy-1.1.19-winslim-linux.tar.gz ]]; then
     echo 'Falta el paquete de Ventoy de WinSlim para Linux (ventoy-winslim/build.sh).' >&2
     exit 1
 fi
-expected='bbc7eb82e73d7ce8e39a8fc579c851f8c790065fc406f9d0b1724b29b8d4c5b6'
+expected='c2a8603ca3353439e191fc9a41621bae03e9e8e488de78f1ece8513ce31182df'
 actual="$(sha256sum vendor/ventoy-1.1.19-winslim-linux.tar.gz | cut -d' ' -f1)"
 if [[ "$actual" != "$expected" ]]; then
     echo 'El SHA-256 del paquete Linux de Ventoy no coincide.' >&2

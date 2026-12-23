@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Prueba del menu de Ventoy WinSlim en QEMU + OVMF (UEFI) con raton virtual.
 #
-#   sudo ventoy-winslim/test-qemu.sh prepare [--theme] [--mbr]  crea el USB virtual
+#   sudo ventoy-winslim/test-qemu.sh prepare [--theme] [--mbr] [--empty]  crea el USB virtual
 #   sudo ventoy-winslim/test-qemu.sh run [--tablet] [--sb]      arranca QEMU en segundo plano
 #   ventoy-winslim/tools/qmp.py /var/tmp/winslim-ventoy-test/qmp.sock ...
 #   sudo ventoy-winslim/test-qemu.sh stop
 #
 #   --theme   instala el tema WinSlim igual que la aplicacion (ventoy.json)
 #   --mbr     tabla de particiones MBR en vez de GPT
+#   --empty   sin ISO de muestra (entrada "No se han encontrado archivos ISO...")
 #   --tablet  puntero absoluto (usb-tablet) en vez de raton relativo (usb-mouse)
 #   --sb      Secure Boot activo (OVMF con las claves de Microsoft)
 #
@@ -24,11 +25,12 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 
 action=${1:-}
 [ $# -gt 0 ] && shift
-theme=0 gpt=-g pointer=usb-mouse sb=0
+theme=0 gpt=-g pointer=usb-mouse sb=0 empty=0
 for arg in "$@"; do
     case "$arg" in
         --theme) theme=1 ;;
         --mbr) gpt= ;;
+        --empty) empty=1 ;;
         --tablet) pointer=usb-tablet ;;
         --sb) sb=1 ;;
         *) fail "opcion desconocida: $arg" ;;
@@ -59,7 +61,7 @@ prepare() {
 
     # ISO de muestra (no arrancan) para llenar y desplazar la lista.
     echo "WinSlim test" > "$work/isodir/readme.txt"
-    for name in "Windows 11 24H2 WinSlim" "Windows 10 22H2 WinSlim" \
+    [ "$empty" = 1 ] || for name in "Windows 11 24H2 WinSlim" "Windows 10 22H2 WinSlim" \
                 "Ubuntu 24.04 LTS" "Debian 12" "Fedora 41" "Linux Mint 22" \
                 "Clonezilla" "GParted Live" "Hirens BootCD PE" "Kali Linux" \
                 "openSUSE Tumbleweed" "Arch Linux" "Rescue Disk" "MemTest86"; do
@@ -147,5 +149,5 @@ case "$action" in
     prepare) prepare ;;
     run) run ;;
     stop) stop ;;
-    *) sed -n '2,15p' "$0"; exit 1 ;;
+    *) sed -n '2,16p' "$0"; exit 1 ;;
 esac

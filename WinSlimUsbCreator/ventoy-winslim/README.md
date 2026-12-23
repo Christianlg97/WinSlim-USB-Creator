@@ -12,7 +12,10 @@ VTOYEFI (`ventoy/ventoy.disk.img.xz`), que recibe:
   (`cursors/*.cur`), convertidos con `tools/cur2png.py`.
 - `/grub/grub.cfg` con `patches/grub-cfg.patch`, que añade también la marca
   `#WinSlim-Revision: N`. La aplicación la lee (junto a `VENTOY_VERSION`) para
-  saber si un USB tiene este Ventoy al día y ofrecer actualizarlo.
+  saber si un USB tiene este Ventoy al día y ofrecer actualizarlo. El parche
+  traduce además la entrada que aparece cuando el USB no tiene ISO: Ventoy la
+  deja en inglés para todos los idiomas, y con el menú en `es_ES` se muestra
+  en español.
 
 ## Cómo funciona
 
@@ -96,7 +99,7 @@ SHA-256. Después hay que actualizar `VENTOY_SHA256` en
 
 ```sh
 sudo apt install qemu-system-x86 ovmf xorriso exfatprogs python3
-sudo WinSlimUsbCreator/ventoy-winslim/test-qemu.sh prepare --theme
+sudo WinSlimUsbCreator/ventoy-winslim/test-qemu.sh prepare --theme   # --empty: sin ISO
 sudo WinSlimUsbCreator/ventoy-winslim/test-qemu.sh run          # --tablet, --sb
 WinSlimUsbCreator/ventoy-winslim/tools/qmp.py /var/tmp/winslim-ventoy-test/qmp.sock \
     sleep 20 shot menu.png rel 150 -60 sleep 1 shot hover.png click left
