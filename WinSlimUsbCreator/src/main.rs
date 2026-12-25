@@ -98,10 +98,17 @@ struct DownloadedIso {
 /// A partir de este tamaño la ISO se descarga por tramos y desde varias fuentes.
 const PARALLEL_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MIRROR_PROBES: usize = 8;
-const AVAILABILITY_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-const AVAILABILITY_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Lectura del RSS de SourceForge: responde enseguida, así que un fallo se muestra pronto.
+const RSS_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const RSS_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Comprobación de la ISO en SourceForge. Su `/download` redirige a
+/// master.dl.sourceforge.net cuando ningún espejo sirve la ISO, y ese servidor puede
+/// tardar más de 10 s en el saludo TLS (que en ureq cuenta como lectura) y hasta 20 s en
+/// entregar el primer byte.
+const AVAILABILITY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const AVAILABILITY_READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// Intentos de la comprobación de disponibilidad antes de dar la ISO por no disponible.
-const AVAILABILITY_ATTEMPTS: u32 = 3;
+const AVAILABILITY_ATTEMPTS: u32 = 2;
 const AVAILABILITY_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Periodo del temporizador de disponibilidad. Con el servidor disponible solo se
 /// comprueba una de cada `SERVER_RECHECK_OK_TICKS` veces (cada diez minutos).
@@ -600,8 +607,8 @@ fn begin(state: &Arc<Mutex<State>>, window: &MainWindow) -> bool {
 fn fetch_latest() -> Result<Iso, String> {
     log_event(format!("INFO etapa=consultar_iso url={RSS}"));
     let response = ureq::builder()
-        .timeout_connect(AVAILABILITY_CONNECT_TIMEOUT)
-        .timeout_read(AVAILABILITY_READ_TIMEOUT)
+        .timeout_connect(RSS_CONNECT_TIMEOUT)
+        .timeout_read(RSS_READ_TIMEOUT)
         .build()
         .get(RSS)
         .set("User-Agent", "WinSlimUsbCreator/0.1")
