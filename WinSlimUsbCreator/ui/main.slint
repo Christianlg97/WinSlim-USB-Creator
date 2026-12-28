@@ -521,7 +521,7 @@ export component MainWindow inherits Window {
     in-out property <bool> firmware-restart-pending: false;
     in-out property <string> firmware-restart-message: "";
     private property <bool> modal-visible: root.confirm-visible || root.logs-visible || root.success-visible
-        || root.close-confirm-visible || root.secure-boot-guide-visible;
+        || root.close-confirm-visible || root.secure-boot-guide-visible || root.ventoy-panel-visible;
     // Un modal tapa la explicación: se cierra para que no siga abierta al volver.
     changed modal-visible => {
         if (root.modal-visible) {
@@ -548,7 +548,7 @@ export component MainWindow inherits Window {
     in-out property <bool> close-confirm-visible: false;
     in-out property <bool> confirm-visible: false;
     // Modo de la preparación que se confirma: 0 instalar o copiar, 1 formatear de
-    // nuevo, 2 actualizar Ventoy y copiar, 3 solo actualizar Ventoy.
+    // nuevo, 2 actualizar o reparar Ventoy (sin copiar ISO).
     in-out property <int> confirm-mode: 0;
     in-out property <string> confirm-disk: "";
     in-out property <int> selected-disk: -1;
@@ -556,20 +556,22 @@ export component MainWindow inherits Window {
     in-out property <bool> gpt: false;
     in-out property <bool> ntfs: false;
     in-out property <bool> reuse-ventoy: false;
-    // Ventoy del USB seleccionado: texto del paso 02, si se puede actualizar y
-    // la opción elegida (0 actualizar y copiar, 1 solo copiar, 2 solo actualizar).
+    in-out property <string> selected-disk-label: "";
+    // Ventoy del USB seleccionado (con `reuse-ventoy`): texto del paso 02, versión
+    // instalada, versión incluida en la aplicación y estado: 0 comprobando, 1 al día,
+    // 2 actualización disponible, 3 más reciente que el incluido, 4 no se pudo leer.
     in-out property <string> ventoy-status: "";
-    in-out property <bool> ventoy-can-update: false;
-    in-out property <int> ventoy-action: 0;
+    in-out property <string> ventoy-installed: "";
     in property <string> ventoy-bundled: "";
-    private property <string> ventoy-select-help: "Actualiza Ventoy a la versión " + root.ventoy-bundled + " de WinSlim (interfaz nueva y ratón) sin borrar los archivos del USB.";
-    private property <[string]> ventoy-select-options: ["Actualizar y copiar la ISO", "Solo copiar la ISO", "Solo actualizar Ventoy"];
-    private property <int> reuse-mode: !root.ventoy-can-update || root.ventoy-action == 1 ? 0 : root.ventoy-action == 0 ? 2 : 3;
+    in-out property <int> ventoy-state: 0;
+    private property <bool> ventoy-can-update: root.ventoy-state == 2;
+    // Panel de Ventoy, bajo la llave inglesa de la cabecera.
+    private property <bool> ventoy-panel-visible: false;
     in-out property <bool> logs-visible: false;
     in-out property <string> log-text: "";
     in-out property <bool> success-visible: false;
     in-out property <string> success-detail: "";
-    // La preparación terminada solo actualizó Ventoy (no copió ninguna ISO).
+    // La preparación terminada solo actualizó o reparó Ventoy (no copió ninguna ISO).
     in-out property <bool> success-update-only: false;
     in-out property <string> restart-message: "";
     in-out property <string> restart-instructions: "";
@@ -654,7 +656,7 @@ export component MainWindow inherits Window {
             }
             if header.width >= 900px : Rectangle {
                 x: header.width / 2 + 220px; y: 31px;
-                width: header.width / 2 - 300px; height: 1px;
+                width: header.width / 2 - 390px; height: 1px;
                 background: @linear-gradient(90deg, #d0d0d03d 0%, #d0d0d000 100%);
             }
             brand := Rectangle {
@@ -676,6 +678,30 @@ export component MainWindow inherits Window {
                     font-weight: 700;
                     vertical-alignment: center;
                     overflow: elide;
+                }
+            }
+            HeaderButton {
+                x: header.width - 150px; y: 13px;
+                help-text: "Muestra la versión de Ventoy del USB seleccionado y permite actualizarlo o repararlo.";
+                clicked => { root.ventoy-panel-visible = true; }
+                // Llave inglesa: Ventoy del USB.
+                Path {
+                    x: 9px; y: 9px;
+                    width: 20px; height: 20px;
+                    viewbox-width: 20; viewbox-height: 20;
+                    commands: "M 15.21 1.97 L 12.01 5.16 L 14.84 7.99 L 18.03 4.79 A 5.5 5.5 0 0 1 10.79 12.03 L 5.22 17.61 A 2 2 0 0 1 2.39 14.78 L 7.97 9.21 A 5.5 5.5 0 0 1 15.21 1.97 Z";
+                    fill: transparent;
+                    stroke: #f5f5f5;
+                    stroke-width: 2px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                }
+                // Hay una actualización para el Ventoy del USB seleccionado.
+                if root.reuse-ventoy && root.ventoy-can-update : Rectangle {
+                    x: 27px; y: 3px;
+                    width: 8px; height: 8px;
+                    border-radius: 4px;
+                    background: FirmwareColors.warning;
                 }
             }
             HeaderButton {
@@ -1258,8 +1284,7 @@ export component MainWindow inherits Window {
                 }
 
                 Rectangle {
-                    // Por debajo de 900 px, «Ventoy del USB» va en su propia fila.
-                    height: root.reuse-ventoy ? (root.width < 900px ? (root.ventoy-can-update ? 290px : 216px) : 190px) : (root.width < 900px ? 160px : 140px);
+                    height: root.reuse-ventoy ? (root.width < 900px ? 216px : 190px) : (root.width < 900px ? 160px : 140px);
                     border-radius: 14px;
                     background: root.active-step == 3 ? #202020ee : root.active-step > 3 ? #191919e8 : #161616e6;
                     border-color: root.active-step == 3 ? #d8d8d8ae : root.active-step > 3 ? #99999970 : #77777755;
@@ -1283,8 +1308,6 @@ export component MainWindow inherits Window {
                             LiveText {
                                 text: root.preparation-complete
                                     ? "USB preparado. Puedes cerrar la aplicación o iniciar desde la unidad."
-                                    : root.reuse-ventoy && root.ventoy-can-update
-                                    ? "Actualiza Ventoy o copia la ISO sin borrar los archivos, o formatea y prepara de nuevo la unidad."
                                     : root.reuse-ventoy
                                     ? "Copia la ISO sin borrar los archivos, o formatea y prepara de nuevo la unidad con el formato seleccionado."
                                     : "Elige el formato de la unidad y pulsa «Preparar USB» para instalar Ventoy y copiar la ISO.";
@@ -1315,43 +1338,19 @@ export component MainWindow inherits Window {
                                 spacing: 20px;
                                 FormatSelect { caption: "Esquema de partición"; help-text: "Elige cómo se organiza el arranque del USB. MBR funciona en más equipos."; options: ["MBR (recomendado)", "GPT"]; current-index: root.gpt ? 1 : 0; width: 175px; enabled: !root.busy; selected(index) => { root.gpt = index == 1; } }
                                 FormatSelect { caption: "Sistema de archivos"; help-text: "Elige el formato para preparar de nuevo el USB. exFAT funciona con más sistemas."; options: ["exFAT (recomendado)", "NTFS"]; current-index: root.ntfs ? 1 : 0; width: 195px; enabled: !root.busy; selected(index) => { root.ntfs = index == 1; } }
-                                if root.ventoy-can-update && root.width >= 900px : FormatSelect {
-                                    caption: "Ventoy del USB";
-                                    help-text: root.ventoy-select-help;
-                                    options: root.ventoy-select-options;
-                                    current-index: root.ventoy-action;
-                                    width: 225px;
-                                    enabled: !root.busy;
-                                    selected(index) => { root.ventoy-action = index; }
-                                }
-                            }
-                            if root.ventoy-can-update && root.width < 900px : HorizontalLayout {
-                                height: 64px;
-                                FormatSelect {
-                                    caption: "Ventoy del USB";
-                                    help-text: root.ventoy-select-help;
-                                    options: root.ventoy-select-options;
-                                    current-index: root.ventoy-action;
-                                    width: 225px;
-                                    enabled: !root.busy;
-                                    selected(index) => { root.ventoy-action = index; }
-                                }
-                                Rectangle { horizontal-stretch: 1; background: transparent; }
                             }
                             HorizontalLayout {
                                 height: 40px;
                                 spacing: 12px;
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
                                 ActionButton {
-                                    label: root.reuse-mode == 2 ? "Actualizar y copiar la ISO" : root.reuse-mode == 3 ? "Actualizar Ventoy" : "Copiar ISO al USB seleccionado";
-                                    help-text: root.reuse-mode == 2 ? "Actualiza Ventoy sin borrar los archivos del USB y después copia la ISO."
-                                        : root.reuse-mode == 3 ? "Actualiza Ventoy sin borrar los archivos del USB. No se copia ninguna ISO."
-                                        : "Copia la ISO al USB sin borrar los demás archivos de la unidad.";
+                                    label: "Copiar ISO al USB seleccionado";
+                                    help-text: "Copia la ISO al USB sin borrar los demás archivos de la unidad.";
                                     help-above: true;
                                     width: 245px;
                                     primary: true;
-                                    enabled: !root.busy && root.selected-disk >= 0 && (root.iso-stage >= 2 || root.reuse-mode == 3);
-                                    clicked => { root.request-prepare(root.reuse-mode); }
+                                    enabled: !root.busy && root.selected-disk >= 0 && root.iso-stage >= 2;
+                                    clicked => { root.request-prepare(0); }
                                 }
                                 ActionButton { label: "Formatear y preparar de nuevo"; help-text: "Borra el USB, vuelve a prepararlo para arrancar y copia la ISO elegida."; help-align-right: true; help-above: true; width: 255px; enabled: !root.busy && root.selected-disk >= 0 && root.iso-stage >= 2; clicked => { root.request-prepare(1); } }
                             }
@@ -1560,6 +1559,130 @@ export component MainWindow inherits Window {
         }
     }
 
+    // Panel de Ventoy, alineado con los botones de la cabecera. Se cierra al pulsar fuera.
+    if root.ventoy-panel-visible : Rectangle {
+        background: #00000080;
+        TouchArea {
+            clicked => { root.ventoy-panel-visible = false; }
+            scroll-event(event) => { return accept; }
+        }
+        ventoy-panel := Rectangle {
+            property <bool> has-disk: root.selected-disk >= 0;
+            property <bool> has-ventoy: self.has-disk && root.reuse-ventoy;
+            property <color> tone: !self.has-ventoy ? FirmwareColors.unknown
+                : root.ventoy-state == 1 ? FirmwareColors.ok
+                : root.ventoy-can-update || root.ventoy-state == 4 ? FirmwareColors.warning : FirmwareColors.unknown;
+            x: parent.width - self.width - 20px;
+            y: 59px;
+            width: 400px;
+            height: 272px;
+            border-radius: 14px;
+            background: #282828;
+            border-color: #aaaaaa77;
+            border-width: 1px;
+            // Los clics dentro del panel no lo cierran.
+            TouchArea { }
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                HorizontalLayout {
+                    height: 26px;
+                    spacing: 10px;
+                    Text { text: "Ventoy del USB"; color: #ffffff; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        border-radius: 13px;
+                        background: #303030e8;
+                        border-color: ventoy-panel.tone.transparentize(45%);
+                        border-width: 1px;
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 12px;
+                            spacing: 7px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle { width: 8px; height: 8px; border-radius: 4px; background: ventoy-panel.tone; }
+                            }
+                            LiveText {
+                                text: !ventoy-panel.has-disk ? "Sin USB"
+                                    : !ventoy-panel.has-ventoy ? "Sin Ventoy"
+                                    : root.ventoy-state == 1 ? "Al día"
+                                    : root.ventoy-state == 2 ? "Actualización disponible"
+                                    : root.ventoy-state == 3 ? "Más reciente"
+                                    : root.ventoy-state == 4 ? "Versión desconocida" : "Comprobando…";
+                                base-color: #e6e8eb;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                horizontal-stretch: 0;
+                            }
+                        }
+                    }
+                }
+                LiveText {
+                    text: ventoy-panel.has-disk ? root.selected-disk-label : "Ningún USB seleccionado";
+                    base-color: #bfc5cd;
+                    font-size: 13px;
+                    overflow: elide;
+                }
+                Rectangle {
+                    height: 68px;
+                    border-radius: 8px;
+                    background: #303030dd;
+                    border-color: #aaaaaa55;
+                    border-width: 1px;
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            Text { text: "Versión instalada"; color: #bfc5cd; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                            LiveText {
+                                text: !ventoy-panel.has-ventoy ? "—" : root.ventoy-state == 0 ? "Comprobando…" : root.ventoy-installed;
+                                base-color: #ffffff; font-size: 13px; font-weight: 600; vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            Text { text: "Versión disponible"; color: #bfc5cd; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: root.ventoy-bundled; color: #ffffff; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                        }
+                    }
+                }
+                LiveText {
+                    text: root.busy ? "Espera a que termine la operación en curso."
+                        : !ventoy-panel.has-disk ? "Selecciona un USB en el paso 02 para ver su versión de Ventoy, actualizarlo o repararlo."
+                        : !ventoy-panel.has-ventoy ? "Este USB no tiene Ventoy. Se instala al prepararlo en el paso 03."
+                        : root.ventoy-state == 1 ? "Si el USB no arranca bien, repáralo: Ventoy se vuelve a instalar sin borrar tus archivos."
+                        : root.ventoy-state == 2 ? "Hay una versión nueva. Se actualiza el arranque del USB sin borrar tus archivos."
+                        : root.ventoy-state == 3 ? "El USB tiene un Ventoy más reciente que el disponible: no se cambia para no volver a una versión anterior."
+                        : root.ventoy-state == 4 ? "No se pudo leer la versión instalada. Al reparar se instala la versión disponible sin borrar tus archivos."
+                        : "Leyendo la versión de Ventoy del USB…";
+                    base-color: #d7dbe0;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    ActionButton { label: "Cerrar"; width: 100px; clicked => { root.ventoy-panel-visible = false; } }
+                    ActionButton {
+                        label: root.ventoy-can-update ? "Actualizar Ventoy" : "Reparar Ventoy";
+                        width: 170px;
+                        primary: root.ventoy-can-update;
+                        enabled: !root.busy && ventoy-panel.has-ventoy && root.ventoy-state != 0 && root.ventoy-state != 3;
+                        clicked => {
+                            root.ventoy-panel-visible = false;
+                            root.request-prepare(2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if root.confirm-visible : Rectangle {
         background: #000000b8;
         // Bloquea los clics y la rueda sobre la pantalla de detrás: sin esto se
@@ -1579,15 +1702,15 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding: 25px;
                 spacing: 17px;
-                Text { text: root.confirm-mode >= 2 ? "Confirmar actualización de Ventoy" : root.reuse-ventoy && root.confirm-mode == 0 ? "Confirmar copia de la ISO" : "Confirmar formateo del USB"; color: #ffffff; font-size: 21px; font-weight: 700; }
-                Text { text: root.confirm-mode >= 2 ? "Se actualizará Ventoy a la versión " + root.ventoy-bundled + " de WinSlim. Se conservarán las particiones y archivos de:" : root.reuse-ventoy && root.confirm-mode == 0 ? "Ventoy ya está instalado. Se conservarán sus particiones y archivos en:" : "Se eliminarán todas las particiones y todos los datos de:"; color: #d1d4da; font-size: 14px; wrap: word-wrap; }
+                Text { text: root.confirm-mode == 2 ? (root.ventoy-can-update ? "Confirmar actualización de Ventoy" : "Confirmar reparación de Ventoy") : root.reuse-ventoy && root.confirm-mode == 0 ? "Confirmar copia de la ISO" : "Confirmar formateo del USB"; color: #ffffff; font-size: 21px; font-weight: 700; }
+                Text { text: root.confirm-mode == 2 ? (root.ventoy-can-update ? "Se actualizará Ventoy a la versión " : "Se volverá a instalar el arranque de Ventoy ") + root.ventoy-bundled + ". Se conservarán las particiones y archivos de:" : root.reuse-ventoy && root.confirm-mode == 0 ? "Ventoy ya está instalado. Se conservarán sus particiones y archivos en:" : "Se eliminarán todas las particiones y todos los datos de:"; color: #d1d4da; font-size: 14px; wrap: word-wrap; }
                 Text { text: root.confirm-disk; color: #ffffff; font-size: 15px; font-weight: 700; wrap: word-wrap; }
-                Text { text: root.confirm-mode == 2 ? "Después se copiará la ISO. Si ya existe otra con el mismo nombre, se guardará una copia nueva." : root.confirm-mode == 3 ? "Solo se actualiza el arranque del USB; no se copia ninguna ISO." : root.reuse-ventoy && root.confirm-mode == 0 ? "Solo se añadirá la ISO. Si ya existe otra con el mismo nombre, se guardará una copia nueva." : root.confirm-mode == 1 ? "Se reinstalará Ventoy con el formato elegido y después se copiará la ISO." : "Comprueba el modelo y la capacidad antes de continuar."; color: #bfc5cd; font-size: 13px; wrap: word-wrap; }
+                Text { text: root.confirm-mode == 2 ? "Solo cambia el arranque del USB; no se copia ninguna ISO." : root.reuse-ventoy && root.confirm-mode == 0 ? "Solo se añadirá la ISO. Si ya existe otra con el mismo nombre, se guardará una copia nueva." : root.confirm-mode == 1 ? "Se reinstalará Ventoy con el formato elegido y después se copiará la ISO." : "Comprueba el modelo y la capacidad antes de continuar."; color: #bfc5cd; font-size: 13px; wrap: word-wrap; }
                 Rectangle { vertical-stretch: 1; background: transparent; }
                 HorizontalLayout {
                     spacing: 10px;
                     ActionButton { label: "Cancelar"; help-text: "Cierra esta confirmación sin modificar la unidad USB."; help-above: true; width: 130px; clicked => { root.cancel-prepare(); } }
-                    ActionButton { label: root.confirm-mode == 2 ? "Actualizar y copiar" : root.confirm-mode == 3 ? "Actualizar Ventoy" : root.reuse-ventoy && root.confirm-mode == 0 ? "Copiar ISO" : "Borrar y preparar"; help-text: root.confirm-mode >= 2 ? "Confirma la actualización de Ventoy sin formatear la unidad." : root.reuse-ventoy && root.confirm-mode == 0 ? "Confirma la copia de la ISO sin formatear la unidad." : "Confirma el borrado y la preparación de la unidad seleccionada."; help-above: true; width: 175px; primary: true; clicked => { root.confirm-prepare(); } }
+                    ActionButton { label: root.confirm-mode == 2 ? (root.ventoy-can-update ? "Actualizar Ventoy" : "Reparar Ventoy") : root.reuse-ventoy && root.confirm-mode == 0 ? "Copiar ISO" : "Borrar y preparar"; help-text: root.confirm-mode == 2 ? "Confirma la operación sobre Ventoy sin formatear la unidad." : root.reuse-ventoy && root.confirm-mode == 0 ? "Confirma la copia de la ISO sin formatear la unidad." : "Confirma el borrado y la preparación de la unidad seleccionada."; help-above: true; width: 175px; primary: true; clicked => { root.confirm-prepare(); } }
                 }
             }
         }
@@ -1653,13 +1776,13 @@ export component MainWindow inherits Window {
                 Text { text: "✓"; color: #d8f5dc; font-size: 36px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
             }
             Text {
-                text: root.success-update-only ? "Ventoy actualizado correctamente" : "USB preparado correctamente";
+                text: root.success-update-only ? (root.ventoy-can-update ? "Ventoy actualizado correctamente" : "Ventoy reparado correctamente") : "USB preparado correctamente";
                 x: 24px; y: 112px; width: parent.width - 48px; height: 34px;
                 color: #ffffff; font-size: 24px; font-weight: 700;
                 horizontal-alignment: center;
             }
             Text {
-                text: root.success-update-only ? "Se ha actualizado el arranque del USB sin borrar sus archivos. Ya puedes iniciar desde la unidad." : "La ISO se ha copiado y verificado. Tu USB ya está listo para instalar WinSlim.";
+                text: root.success-update-only ? "Se ha renovado el arranque del USB sin borrar sus archivos. Ya puedes iniciar desde la unidad." : "La ISO se ha copiado y verificado. Tu USB ya está listo para instalar WinSlim.";
                 x: 34px; y: 156px; width: parent.width - 68px; height: 46px;
                 color: #d7dbe0; font-size: 15px; wrap: word-wrap;
                 horizontal-alignment: center;

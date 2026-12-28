@@ -2367,9 +2367,7 @@ enum PrepareMode {
     Default,
     /// Formatear y preparar de nuevo.
     Reinstall,
-    /// Actualizar el Ventoy del USB (sin borrar datos) y copiar la ISO.
-    UpdateAndCopy,
-    /// Solo actualizar el Ventoy del USB; no se copia ninguna ISO.
+    /// Actualizar o reparar el Ventoy del USB (sin borrar datos ni copiar ISO).
     UpdateOnly,
 }
 
@@ -2377,8 +2375,7 @@ impl PrepareMode {
     fn from_ui(value: i32) -> Self {
         match value {
             1 => Self::Reinstall,
-            2 => Self::UpdateAndCopy,
-            3 => Self::UpdateOnly,
+            2 => Self::UpdateOnly,
             _ => Self::Default,
         }
     }
@@ -2387,8 +2384,7 @@ impl PrepareMode {
         match self {
             Self::Default => 0,
             Self::Reinstall => 1,
-            Self::UpdateAndCopy => 2,
-            Self::UpdateOnly => 3,
+            Self::UpdateOnly => 2,
         }
     }
 
@@ -2400,7 +2396,6 @@ impl PrepareMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UsbAction {
     CopyExisting,
-    UpdateAndCopy,
     UpdateOnly,
     InstallFresh,
     Reinstall,
@@ -2409,14 +2404,7 @@ enum UsbAction {
 impl UsbAction {
     /// Conserva las particiones y archivos del USB.
     fn keeps_data(self) -> bool {
-        matches!(
-            self,
-            Self::CopyExisting | Self::UpdateAndCopy | Self::UpdateOnly
-        )
-    }
-
-    fn updates_ventoy(self) -> bool {
-        matches!(self, Self::UpdateAndCopy | Self::UpdateOnly)
+        matches!(self, Self::CopyExisting | Self::UpdateOnly)
     }
 }
 
@@ -2438,11 +2426,10 @@ fn usb_action(
         PrepareMode::Reinstall => {
             Err("No se puede reinstalar Ventoy porque ya no está presente en el USB.".into())
         }
-        PrepareMode::UpdateAndCopy | PrepareMode::UpdateOnly if !ventoy_found => {
-            Err("No se puede actualizar Ventoy porque ya no está presente en el USB.".into())
-        }
-        PrepareMode::UpdateAndCopy => Ok(UsbAction::UpdateAndCopy),
-        PrepareMode::UpdateOnly => Ok(UsbAction::UpdateOnly),
+        PrepareMode::UpdateOnly if ventoy_found => Ok(UsbAction::UpdateOnly),
+        PrepareMode::UpdateOnly => Err(
+            "No se puede actualizar ni reparar Ventoy porque ya no está presente en el USB.".into(),
+        ),
     }
 }
 
@@ -2461,6 +2448,23 @@ struct InstalledVentoy {
     version: String,
     /// `None`: Ventoy oficial, sin las modificaciones de WinSlim.
     winslim_revision: Option<u32>,
+}
+
+impl InstalledVentoy {
+    fn label(&self) -> String {
+        match self.winslim_revision {
+            Some(revision) => format!("{} WinSlim (rev. {revision})", self.version),
+            None => format!("{} oficial", self.version),
+        }
+    }
+}
+
+/// El Ventoy que instala la aplicación.
+fn bundled_ventoy() -> InstalledVentoy {
+    InstalledVentoy {
+        version: BUNDLED_VENTOY_VERSION.into(),
+        winslim_revision: Some(WINSLIM_VENTOY_REVISION),
+    }
 }
 
 fn parse_installed_ventoy(grub_cfg: &str) -> Option<InstalledVentoy> {
@@ -2509,6 +2513,18 @@ enum VentoyUpdate {
     Unknown,
 }
 
+impl VentoyUpdate {
+    /// Valores de `ventoy-state` (`0` es «comprobando»).
+    fn ui_value(self) -> i32 {
+        match self {
+            Self::UpToDate => 1,
+            Self::Available => 2,
+            Self::Newer => 3,
+            Self::Unknown => 4,
+        }
+    }
+}
+
 fn ventoy_update(installed: Option<&InstalledVentoy>) -> VentoyUpdate {
     let Some(installed) = installed else {
         return VentoyUpdate::Unknown;
@@ -2528,16 +2544,13 @@ fn ventoy_update(installed: Option<&InstalledVentoy>) -> VentoyUpdate {
 /// Texto del paso 02 para un USB con Ventoy.
 fn ventoy_status_text(installed: Option<&InstalledVentoy>) -> String {
     let Some(found) = installed else {
-        return "Ventoy detectado (versión desconocida): puedes actualizarlo, copiar la ISO sin borrar o formatear de nuevo".into();
+        return "Ventoy detectado (versión desconocida): puedes copiar la ISO sin borrar, repararlo con la llave inglesa de arriba o formatear de nuevo".into();
     };
-    let name = if found.winslim_revision.is_some() {
-        format!("Ventoy {} WinSlim", found.version)
-    } else {
-        format!("Ventoy {}", found.version)
-    };
+    let name = format!("Ventoy {}", found.label());
     match ventoy_update(installed) {
         VentoyUpdate::Available => format!(
-            "{name} detectado · disponible {BUNDLED_VENTOY_VERSION} WinSlim: puedes actualizarlo sin borrar tus archivos"
+            "{name} detectado · disponible {}: actualízalo con la llave inglesa de arriba sin borrar tus archivos",
+            bundled_ventoy().label()
         ),
         VentoyUpdate::UpToDate => {
             format!("{name} detectado y al día: puedes copiar la ISO sin borrar o formatear de nuevo")
@@ -2549,8 +2562,8 @@ fn ventoy_status_text(installed: Option<&InstalledVentoy>) -> String {
 }
 
 /// Lee en segundo plano la versión de Ventoy del USB `number` (en Linux puede
-/// tener que montar VTOYEFI) y, si sigue seleccionado, la muestra en los pasos
-/// 02 y 03 con las opciones de actualización que correspondan.
+/// tener que montar VTOYEFI) y, si sigue seleccionado, la muestra en el paso 02
+/// y en el panel de Ventoy (llave inglesa de la cabecera).
 fn check_installed_ventoy(weak: &slint::Weak<MainWindow>, state: &Arc<Mutex<State>>, number: u32) {
     let Some(disk) = lock_state(state)
         .disks
@@ -2577,17 +2590,12 @@ fn check_installed_ventoy(weak: &slint::Weak<MainWindow>, state: &Arc<Mutex<Stat
                 return;
             }
             w.set_ventoy_status(status.into());
-            w.set_ventoy_can_update(matches!(
-                update,
-                VentoyUpdate::Available | VentoyUpdate::Unknown
-            ));
-            // Con una versión anterior se propone actualizar; si no se pudo leer,
-            // solo copiar.
-            w.set_ventoy_action(if update == VentoyUpdate::Available {
-                0
-            } else {
-                1
-            });
+            w.set_ventoy_installed(
+                installed
+                    .map_or("Desconocida".into(), |found| found.label())
+                    .into(),
+            );
+            w.set_ventoy_state(update.ui_value());
         });
     });
 }
@@ -3044,7 +3052,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
     size_initial_window(&window);
     window.set_restart_instructions(restart_instructions().into());
-    window.set_ventoy_bundled(BUNDLED_VENTOY_VERSION.into());
+    window.set_ventoy_bundled(bundled_ventoy().label().into());
     // En Windows, softbuffer puede reutilizar su caché de daños aunque el área
     // cliente se haya vaciado al minimizar. Invalidar el fondo obliga a Slint
     // a pintar de nuevo toda la ventana al restaurarla o maximizarla.
@@ -3802,22 +3810,23 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         let weak = window.as_weak();
         window.on_select_disk(move |number| {
-            let reuse = {
+            let (reuse, label) = {
                 let mut state = lock_state(&state);
                 state.selected = Some(number as u32);
-                state
-                    .disks
-                    .iter()
-                    .find(|disk| disk.number == number as u32)
-                    .and_then(|disk| ventoy_data_location(disk).ok())
-                    .flatten()
-                    .is_some()
+                let disk = state.disks.iter().find(|disk| disk.number == number as u32);
+                (
+                    disk.and_then(|disk| ventoy_data_location(disk).ok())
+                        .flatten()
+                        .is_some(),
+                    disk.map(disk_label).unwrap_or_default(),
+                )
             };
             if let Some(w) = weak.upgrade() {
                 w.set_selected_disk(number);
                 w.set_reuse_ventoy(reuse);
                 w.set_preparation_complete(false);
-                w.set_ventoy_can_update(false);
+                w.set_selected_disk_label(label.into());
+                w.set_ventoy_state(0);
                 w.set_ventoy_status("Comprobando la versión de Ventoy del USB…".into());
             }
             if reuse {
@@ -4548,24 +4557,20 @@ mod tests {
             UsbAction::InstallFresh
         );
         assert_eq!(
-            usb_action(true, true, UpdateAndCopy).unwrap(),
-            UsbAction::UpdateAndCopy
-        );
-        assert_eq!(
             usb_action(true, true, UpdateOnly).unwrap(),
             UsbAction::UpdateOnly
         );
         assert!(usb_action(true, false, Default).is_err());
         assert!(usb_action(false, true, Default).is_err());
-        for mode in [Reinstall, UpdateAndCopy, UpdateOnly] {
+        for mode in [Reinstall, UpdateOnly] {
             assert!(usb_action(false, false, mode).is_err());
         }
-        assert!(UsbAction::UpdateAndCopy.keeps_data() && UsbAction::UpdateOnly.keeps_data());
+        assert!(UsbAction::CopyExisting.keeps_data() && UsbAction::UpdateOnly.keeps_data());
         assert!(!UsbAction::Reinstall.keeps_data() && !UsbAction::InstallFresh.keeps_data());
-        for mode in [Default, Reinstall, UpdateAndCopy, UpdateOnly] {
+        for mode in [Default, Reinstall, UpdateOnly] {
             assert_eq!(PrepareMode::from_ui(mode.ui_value()), mode);
         }
-        assert!(!UpdateOnly.copies_iso() && UpdateAndCopy.copies_iso());
+        assert!(!UpdateOnly.copies_iso() && Default.copies_iso() && Reinstall.copies_iso());
     }
 
     #[test]
@@ -4587,6 +4592,11 @@ mod tests {
         assert_eq!(found.winslim_revision, Some(WINSLIM_VENTOY_REVISION));
         assert_eq!(ventoy_update(Some(&found)), VentoyUpdate::UpToDate);
         assert!(ventoy_status_text(Some(&found)).contains("WinSlim"));
+        assert_eq!(found, bundled_ventoy());
+        assert_eq!(
+            found.label(),
+            format!("{BUNDLED_VENTOY_VERSION} WinSlim (rev. {WINSLIM_VENTOY_REVISION})")
+        );
 
         let older_revision = format!(
             "set VENTOY_VERSION=\"{BUNDLED_VENTOY_VERSION}\"\r\n#WinSlim-Revision: {}\r\n",
@@ -4594,6 +4604,8 @@ mod tests {
         );
         let found = parse_installed_ventoy(&older_revision).unwrap();
         assert_eq!(ventoy_update(Some(&found)), VentoyUpdate::Available);
+        // Con la misma versión, la revisión distingue el instalado del disponible.
+        assert_ne!(found.label(), bundled_ventoy().label());
 
         let newer = parse_installed_ventoy("set VENTOY_VERSION=\"9.0\"\n").unwrap();
         assert_eq!(ventoy_update(Some(&newer)), VentoyUpdate::Newer);

@@ -925,7 +925,7 @@ pub(super) fn run_ventoy(
         }
         VentoyOperation::Update => (
             "actualizar_ventoy",
-            "la actualización",
+            "la actualización o reparación",
             format!("VTOYCLI /U /PhyDrive:{}", disk.number),
         ),
     };
@@ -1199,10 +1199,6 @@ pub(super) fn prepare(
                 "La ISO está guardada en el USB que se va a borrar. Muévela a otra unidad.".into(),
             );
         }
-        // La actualización desmonta las particiones del USB durante unos segundos.
-        if action.updates_ventoy() && iso_on_selected_disk(local_iso, &current) {
-            return Err("La ISO está guardada en el mismo USB. Para actualizar Ventoy, muévela antes a otra unidad o elige «Solo copiar la ISO».".into());
-        }
         if !keeps_data && current.size < iso.size + 256 * 1024 * 1024 {
             return Err("El USB no tiene capacidad suficiente para la ISO y Ventoy".into());
         }
@@ -1227,10 +1223,10 @@ pub(super) fn prepare(
     } else {
         status(weak.clone(), "Verificando el paquete de Ventoy…");
         let exe = ventoy_exe()?;
-        if action.updates_ventoy() {
+        if action == UsbAction::UpdateOnly {
             status(
                 weak.clone(),
-                "Actualizando Ventoy en el USB; se conservan tus archivos…",
+                "Renovando el arranque de Ventoy en el USB; se conservan tus archivos…",
             );
             run_ventoy(&exe, &disk, VentoyOperation::Update)?;
         } else {
@@ -1311,7 +1307,7 @@ pub(super) fn prepare(
             theme_warning
         ),
         None => format!(
-            "Ventoy actualizado a {BUNDLED_VENTOY_VERSION} WinSlim: Disco {} · {} · {}:{}",
+            "Ventoy {BUNDLED_VENTOY_VERSION} WinSlim: Disco {} · {} · {}:{}",
             disk.number, disk.friendly_name, letter, theme_warning
         ),
     })

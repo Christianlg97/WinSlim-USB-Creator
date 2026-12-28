@@ -554,10 +554,6 @@ pub(super) fn prepare(
                 "La ISO está guardada en el USB que se va a borrar. Muévela a otra unidad.".into(),
             );
         }
-        // La actualización desmonta las particiones del USB durante unos segundos.
-        if action.updates_ventoy() && iso_on_selected_disk(local_iso, &current) {
-            return Err("La ISO está guardada en el mismo USB. Para actualizar Ventoy, muévela antes a otra unidad o elige «Solo copiar la ISO».".into());
-        }
         if !keeps_data && current.size < iso.size + 256 * 1024 * 1024 {
             return Err("El USB no tiene capacidad suficiente para la ISO y Ventoy".into());
         }
@@ -591,10 +587,10 @@ pub(super) fn prepare(
             .current_dir(&package)
             .arg("/bin/sh")
             .arg(package.join("Ventoy2Disk.sh"));
-        if action.updates_ventoy() {
+        if action == UsbAction::UpdateOnly {
             status(
                 weak.clone(),
-                "Actualizando Ventoy en el USB; se conservan tus archivos…",
+                "Renovando el arranque de Ventoy en el USB; se conservan tus archivos…",
             );
             command.arg("-u");
         } else {
@@ -714,7 +710,7 @@ pub(super) fn prepare(
             theme_warning
         ),
         None => format!(
-            "Ventoy actualizado a {BUNDLED_VENTOY_VERSION} WinSlim: {}{}",
+            "Ventoy {BUNDLED_VENTOY_VERSION} WinSlim: {}{}",
             disk.friendly_name, theme_warning
         ),
     })
